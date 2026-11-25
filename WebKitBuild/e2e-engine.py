@@ -349,7 +349,12 @@ class Presentation:
         self.messages = []
         self.error = None
         self.reader = threading.Thread(target=self._read, daemon=True)
-        self.reader.start()
+        try:
+            self.reader.start()
+        except BaseException:
+            self.process.kill()
+            self.process.wait()
+            raise
 
     def _read(self):
         try:
@@ -383,11 +388,16 @@ class Presentation:
         return self
 
     def __exit__(self, *exception):
-        self.process.terminate()
-        self.process.wait(timeout=5)
-        self.reader.join(timeout=1)
-        self.process.stdout.close()
-        self.process.stderr.close()
+        try:
+            self.process.terminate()
+            self.process.wait(timeout=5)
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+            self.reader.join(timeout=1)
+            self.process.stdout.close()
+            self.process.stderr.close()
 
 
 def present_inspector(host, block, receiver):

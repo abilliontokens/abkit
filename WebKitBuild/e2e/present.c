@@ -1,11 +1,14 @@
 // Headless ABHost Mach presentation receiver. Prints JSON lines; never opens a window.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurface.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
+#include <mach/notify.h>
 #include <servers/bootstrap.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 struct Buffer {
     uint32_t block;
@@ -45,10 +48,34 @@ static int fail(const char* message)
     return 1;
 }
 
+static void parentExited(void* context)
+{
+    (void)context;
+    _exit(1);
+}
+
+// Nothing else stops this receiver if its spawner dies (even by SIGKILL), so follow the parent out.
+static int exitWithParent(void)
+{
+    pid_t parent = getppid();
+    if (parent == 1)
+        return 0;
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)parent,
+        DISPATCH_PROC_EXIT, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    if (!source)
+        return 0;
+    dispatch_source_set_event_handler_f(source, parentExited);
+    dispatch_resume(source);
+    // The parent may have exited before the source was armed; it was reparented to launchd then.
+    return getppid() == parent;
+}
+
 int main(int argc, char** argv)
 {
     if (argc != 2)
         return fail("usage: present MACH_SERVICE");
+    if (!exitWithParent())
+        return fail("parent process exited");
     mach_port_t service = MACH_PORT_NULL;
     mach_port_t host = MACH_PORT_NULL;
     if (bootstrap_check_in(bootstrap_port, argv[1], &service) != KERN_SUCCESS)
@@ -74,6 +101,11 @@ int main(int argc, char** argv)
             if (message.header.msgh_size != 48 || words[10] != 1 || host)
                 return fail("invalid hello");
             host = words[7];
+            // The host's death arrives on the service port as a dead-name notification; exit on it.
+            mach_port_t previous = MACH_PORT_NULL;
+            if (mach_port_request_notification(mach_task_self(), host, MACH_NOTIFY_DEAD_NAME, 1,
+                service, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous) != KERN_SUCCESS)
+                return fail("host port is already dead");
             puts("{\"hello\":true}");
             break;
         case 2: {
@@ -147,6 +179,8 @@ int main(int argc, char** argv)
                 return fail("invalid bye message");
             removeBuffers(words[6], 0, 1);
             break;
+        case MACH_NOTIFY_DEAD_NAME:
+            return fail("host Mach port died");
         default:
             return fail("unknown Mach message");
         }
