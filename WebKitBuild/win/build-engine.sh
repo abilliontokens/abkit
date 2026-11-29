@@ -25,8 +25,11 @@
 #   XWIN_DIR         an existing xwin splat to use instead of win/xwin
 #   WEBKIT_LLVM_BIN  the LLVM tools' directory (default: /usr/lib/llvm-23/bin,
 #                    or Homebrew's llvm)
-#   JOBS, NICE       ninja's parallelism (default: the number of CPUs) and the
-#                    build's niceness (default: 10)
+#   JOBS, NICE       ninja's parallelism (default: as many jobs as the memory
+#                    carries, at most one per CPU; WebKitBuild/ninja.sh) and
+#                    the build's niceness (default: 10)
+#   BUILD_MINUTES    build the engine for at most that long, then exit 3;
+#                    running again resumes
 #
 # Usage: build-engine.sh windows-x64|windows-arm64 OUT_DIR
 set -e
@@ -66,7 +69,6 @@ download() {
 
 case $(uname -s) in
 Linux)
-	cpus=$(nproc)
 	if command -v apt-get >/dev/null; then
 		packages="cmake ninja-build pkgconf python3 perl libjson-pp-perl ruby gperf unifdef libglib2.0-dev-bin g++ zstd curl ca-certificates gnupg"
 		[ -n "$CCACHE_DIR" ] && packages="$packages ccache"
@@ -95,7 +97,6 @@ Linux)
 	;;
 Darwin)
 	: "${WEBKIT_LLVM_BIN:=$(brew --prefix llvm)/bin}"
-	cpus=$(sysctl -n hw.ncpu)
 	;;
 *)
 	echo "$0: cross-compiles from Linux or macOS only" >&2
@@ -155,7 +156,7 @@ sh "$root/WebKitBuild/configure-wpe-win.sh" "$arch" \
 	-DCMAKE_C_COMPILER_LAUNCHER="$launcher" -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher"
 
 build=$root/WebKitBuild/wpe-win-$arch
-nice -n "${NICE:-10}" ninja -C "$build" -j "${JOBS:-$cpus}"
+NICE=${NICE:-10} sh "$root/WebKitBuild/ninja.sh" "$build"
 [ -n "$launcher" ] && ccache -s
 
 sh "$root/WebKitBuild/package-engine-win.sh" "$arch" "$build" "$out"

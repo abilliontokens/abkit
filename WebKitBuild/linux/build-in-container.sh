@@ -7,7 +7,6 @@ root=$(cd "$here/../.." && pwd)
 target=$1
 out=$2
 work=$root/WebKitBuild/linux/work/$target
-jobs=${JOBS:-$(nproc)}
 
 echo "== $target: dependencies"
 sh "$here/build-deps.sh" "$work"
@@ -22,7 +21,7 @@ sh "$root/WebKitBuild/configure-wpe-linux.sh" "$work/webkit" "$work/prefix"
 
 echo "== $target: build"
 ccache --zero-stats >/dev/null 2>&1 || true
-nice -n "${NICE:-0}" ninja -C "$work/webkit" -j "$jobs" ${NINJA_ARGS:-}
+sh "$root/WebKitBuild/ninja.sh" "$work/webkit" ${NINJA_ARGS:-}
 ccache --show-stats 2>/dev/null || true
 
 echo "== $target: package"

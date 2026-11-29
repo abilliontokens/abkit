@@ -44,8 +44,10 @@
 #   CCACHE_DIR    the ccache directory, mounted into the container; every compiler run goes through
 #                 it, so a run that ran out of time finishes from it. Without it the cache is kept
 #                 in WebKitBuild/linux/work/TARGET/ccache.
-#   JOBS          parallel jobs (default: the CPUs the container sees)
+#   JOBS          parallel jobs (default: as many as the memory carries, at most one per CPU;
+#                 WebKitBuild/ninja.sh)
 #   NICE          niceness of the build (default 0)
+#   BUILD_MINUTES build the engine for at most that long, then exit 3; running again resumes
 #   NINJA_ARGS    more arguments for the engine's ninja (such as -k 0)
 #   DOCKER_BUILD_ARGS  more arguments for building the image (such as --add-host for a mirror)
 # Intermediate files stay in WebKitBuild/linux/work/TARGET (about 15 GB); delete it when done.
@@ -84,4 +86,5 @@ exec docker run --rm --network host --platform "$platform" --user "$(id -u):$(id
 	-e CCACHE_COMPILERCHECK=content -e CCACHE_BASEDIR=/src -e CCACHE_NOHASHDIR=1 \
 	-e CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime \
 	-e JOBS="${JOBS:-}" -e NICE="${NICE:-0}" -e NINJA_ARGS="${NINJA_ARGS:-}" \
+	-e BUILD_MINUTES="${BUILD_MINUTES:-}" \
 	"$image" sh /src/WebKitBuild/linux/build-in-container.sh "$target" /out

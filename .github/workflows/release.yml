@@ -14,14 +14,20 @@ name: Release
 # APPLE_API_KEY_P8 (WebKitBuild/darwin/notarize-engine.sh), the secrets Tern's
 # release uses; a tag's build fails without them, one by hand signs ad hoc.
 #
-# Runners, as Tern's (apps/build/README.md in the monorepo): x86_64 Linux hosts
-# are vmon microVMs on our cluster (`vmon-small`, `vmon-xlarge`: 16 vCPU), which
-# build linux-x64 and linux-musl-x64 in containers and cross-compile both
-# Windows targets; vmon has no arm64 or macOS hosts, so the arm64 Linux
-# targets and both Macs build on Blacksmith (darwin-x64 under Rosetta, see
-# WebKitBuild/darwin/build-engine.sh). Compiles go through ccache, saved
-# after every build step that ran, also one the time limit stopped: a run that
-# timed out is re-run (`gh run rerun --failed`) and resumes from its cache.
+# Runners: every build runs on Blacksmith, whose machines have their memory to
+# themselves: Ubuntu 24.04 with 16 vCPU (x64 for linux-x64 and linux-musl-x64,
+# built in containers, and both Windows targets, cross-compiled; arm64 for the
+# arm64 Linux targets) and macos-26 for both Macs (darwin-x64 under Rosetta, see
+# WebKitBuild/darwin/build-engine.sh). `version` and `publish` take a
+# `vmon-small` microVM on our cluster. vmon's nodes admit guests at twice their
+# memory, so a WebKit build using a `vmon-xlarge` guest's 32 GiB stalls until
+# its node ends it.
+#
+# Compiles go through ccache. A Linux or Windows build stops after
+# BUILD_MINUTES (WebKitBuild/ninja.sh), its cache is saved, and the next step
+# resumes it, so a cold build keeps what each slice compiled even when its
+# runner is lost: re-run it (`gh run rerun --failed`) and it resumes from the
+# last slice. The cache is also saved when a build fails or times out.
 on:
    push:
       tags: ["v*"]
@@ -76,12 +82,12 @@ jobs:
               all='[
                  {"target": "darwin-arm64", "os": "blacksmith-12vcpu-macos-26", "script": "darwin", "platform": "macos", "arch": "arm64"},
                  {"target": "darwin-x64", "os": "blacksmith-12vcpu-macos-26", "script": "darwin", "platform": "macos", "arch": "x86_64"},
-                 {"target": "linux-x64", "os": "vmon-xlarge", "script": "linux", "platform": "linux", "arch": "x86_64"},
+                 {"target": "linux-x64", "os": "blacksmith-16vcpu-ubuntu-2404", "script": "linux", "platform": "linux", "arch": "x86_64"},
                  {"target": "linux-arm64", "os": "blacksmith-16vcpu-ubuntu-2404-arm", "script": "linux", "platform": "linux", "arch": "arm64"},
-                 {"target": "linux-musl-x64", "os": "vmon-xlarge", "script": "linux", "platform": "linux-musl", "arch": "x86_64"},
+                 {"target": "linux-musl-x64", "os": "blacksmith-16vcpu-ubuntu-2404", "script": "linux", "platform": "linux-musl", "arch": "x86_64"},
                  {"target": "linux-musl-arm64", "os": "blacksmith-16vcpu-ubuntu-2404-arm", "script": "linux", "platform": "linux-musl", "arch": "arm64"},
-                 {"target": "windows-x64", "os": "vmon-xlarge", "script": "win", "platform": "windows", "arch": "x86_64", "test": "windows-2025"},
-                 {"target": "windows-arm64", "os": "vmon-xlarge", "script": "win", "platform": "windows", "arch": "arm64", "test": "windows-11-arm"}
+                 {"target": "windows-x64", "os": "blacksmith-16vcpu-ubuntu-2404", "script": "win", "platform": "windows", "arch": "x86_64", "test": "windows-2025"},
+                 {"target": "windows-arm64", "os": "blacksmith-16vcpu-ubuntu-2404", "script": "win", "platform": "windows", "arch": "arm64", "test": "windows-11-arm"}
               ]'
               if [[ $GITHUB_REF == refs/tags/v* || -z $TARGETS ]]; then
                  build=$(jq -c . <<<"$all")
@@ -167,8 +173,46 @@ jobs:
               fi
               echo "MACOS_SIGN_IDENTITY=$identity" >>"$GITHUB_ENV"
 
+         # Exit 3: BUILD_MINUTES ran out (`done=false`), and the next slice resumes. The Mac
+         # builds ignore BUILD_MINUTES and finish in this step.
          - name: Build
+           id: build1
            timeout-minutes: 330
+           env:
+              BUILD_MINUTES: 50
+           run: |
+              status=0
+              WebKitBuild/"$SCRIPT"/build-engine.sh "$TARGET" "$PWD/dist/abkit" || status=$?
+              [[ $status == 0 || $status == 3 ]] || exit "$status"
+              echo "done=$([[ $status == 0 ]] && echo true || echo false)" >>"$GITHUB_OUTPUT"
+
+         - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+           if: steps.build1.outputs.done == 'false'
+           with:
+              path: .ccache
+              key: ccache-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}-1
+
+         - name: Build (continued)
+           id: build2
+           if: steps.build1.outputs.done == 'false'
+           timeout-minutes: 80
+           env:
+              BUILD_MINUTES: 50
+           run: |
+              status=0
+              WebKitBuild/"$SCRIPT"/build-engine.sh "$TARGET" "$PWD/dist/abkit" || status=$?
+              [[ $status == 0 || $status == 3 ]] || exit "$status"
+              echo "done=$([[ $status == 0 ]] && echo true || echo false)" >>"$GITHUB_OUTPUT"
+
+         - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+           if: steps.build2.outputs.done == 'false'
+           with:
+              path: .ccache
+              key: ccache-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}-2
+
+         - name: Build (to the end)
+           if: steps.build2.outputs.done == 'false'
+           timeout-minutes: 150
            run: WebKitBuild/"$SCRIPT"/build-engine.sh "$TARGET" "$PWD/dist/abkit"
 
          - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
