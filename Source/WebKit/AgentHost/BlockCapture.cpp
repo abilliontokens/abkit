@@ -41,10 +41,13 @@ namespace AgentHost {
 // page's layers held then. So the capture lets two animation frames pass
 // after the suppression ended, which takes a rendering update of the page as
 // it is now and the frame made of it (the page's next update waits for that
-// frame to be shown), and takes the last frame it got by then. The whole
-// document is such a frame with the view at the document's size for that
-// moment (layout that depends on the viewport's height sees the taller one).
-// The still is cropped, scaled and encoded off the main loop.
+// frame to be shown), and takes the last frame it got by then. The frame is
+// rendered at the capture's scale, the view taking it for that moment (a page
+// shown small renders few pixels; scaling its frame up would blur the image),
+// as near as the engine renders (`frameScale`). The whole document is such a
+// frame with the view at the document's size for that moment too (layout that
+// depends on the viewport's height sees the taller one). The still is
+// cropped, scaled the rest of the way and encoded off the main loop.
 
 // How long a capture waits for the page to settle, and then for its frame.
 static constexpr unsigned settlePatience = 500;
@@ -56,6 +59,13 @@ static const char settleScript[] = "await new Promise((r) => requestAnimationFra
 static const char extentScript[] = "const d = document.documentElement, b = document.body; "
     "return [Math.max(d ? d.scrollWidth : 0, b ? b.scrollWidth : 0, innerWidth), Math.max(d ? d.scrollHeight : 0, b ? b.scrollHeight : 0, innerHeight)].join();";
 
+// The scale (px per CSS px) a capture at `scale` renders its frame of a `width` x `height` CSS px view at: `scale`
+// within the block's scales, lowered to fit `maxFrameSide` while that stays within them.
+static double frameScale(double scale, double width, double height)
+{
+    return std::clamp(std::min(scale, maxFrameSide / std::max(width, height)), minScale, maxScale);
+}
+
 struct Block::CaptureRequest {
     Reply reply;
     std::optional<Area> rect;
@@ -64,9 +74,10 @@ struct Block::CaptureRequest {
     ImageFormat format { ImageFormat::PNG };
     int quality { 80 };
 
-    // The size (CSS px) of the view the frame is of.
+    // The size (CSS px) of the view the frame is of, and the scale it renders the frame at.
     unsigned viewWidth { 0 };
     unsigned viewHeight { 0 };
+    double frameScale { 1 };
     // The last frame of that size rendered since the suppression ended, and whether the page has settled since.
     std::optional<Still> latest;
     bool settled { false };
@@ -143,6 +154,7 @@ void Block::startNextCapture()
     auto request = m_capture;
     request->viewWidth = m_width;
     request->viewHeight = m_height;
+    request->frameScale = frameScale(request->scale, m_width, m_height);
     // One wait for the whole capture: a page held by a dialog neither measures itself nor draws.
     request->timer = runAfter(2 * settlePatience + framePatience, [weakThis = weak_from_this(), request] {
         request->timer = 0;
@@ -171,7 +183,7 @@ void Block::startNextCapture()
         }
         width = std::max(std::round(width), static_cast<double>(request->viewWidth));
         height = std::max(std::round(height), static_cast<double>(request->viewHeight));
-        double scale = wpe_view_get_scale(block->m_wpeView);
+        double scale = frameScale(request->scale, width, height);
         if (width * scale > maxFrameSide || height * scale > maxFrameSide) {
             GChars message(g_strdup_printf("capture: WPE WebKit renders at most %.0f px a side; the document is %.0f×%.0f CSS px at %g px each", maxFrameSide, width, height, scale));
             block->finishCapture(request, std::nullopt, message.get());
@@ -179,6 +191,7 @@ void Block::startNextCapture()
         }
         request->viewWidth = static_cast<unsigned>(width);
         request->viewHeight = static_cast<unsigned>(height);
+        request->frameScale = scale;
         block->grabStill(request);
     });
 }
@@ -186,11 +199,10 @@ void Block::startNextCapture()
 void Block::grabStill(const std::shared_ptr<CaptureRequest>& request)
 {
     m_frameWaiter = [this, request](WPEBuffer* buffer) {
-        double scale = wpe_view_get_scale(m_wpeView);
         int width = wpe_buffer_get_width(buffer);
         int height = wpe_buffer_get_height(buffer);
-        // A frame of another size is of the view before it took the size the capture gave it.
-        if (std::abs(width - request->viewWidth * scale) > 1 || std::abs(height - request->viewHeight * scale) > 1)
+        // A frame of another size is of the view before it took the size and scale the capture gave it.
+        if (std::abs(width - request->viewWidth * request->frameScale) > 1 || std::abs(height - request->viewHeight * request->frameScale) > 1)
             return;
         GError* error = nullptr;
         // The bytes stay the buffer's.
@@ -218,11 +230,14 @@ void Block::grabStill(const std::shared_ptr<CaptureRequest>& request)
             request->latest = std::move(still);
     };
     updateCompositionSuppressed();
+    bool rescaled = wpe_view_get_scale(m_wpeView) != request->frameScale;
+    if (rescaled)
+        setViewScale(m_wpeView, request->frameScale);
     if (request->viewWidth != m_width || request->viewHeight != m_height)
         resizeView(m_wpeView, static_cast<int>(request->viewWidth), static_cast<int>(request->viewHeight));
     // A presented page renders only when it changes: what it shows now is its last frame, which the client still
     // holds (so it is not drawn into).
-    else if (m_presentation && m_presentation->latest)
+    else if (!rescaled && m_presentation && m_presentation->latest)
         m_frameWaiter(m_presentation->latest.get());
     // A page held by a dialog does not settle: the capture then takes what was rendered, or the next frame.
     runPatiently(settleScript, settlePatience, [weakThis = weak_from_this(), request] {
@@ -269,7 +284,8 @@ void Block::finishCapture(const std::shared_ptr<CaptureRequest>& request, std::o
     m_frameWaiter = nullptr;
     cancelCaptureTimer(*request);
     updateCompositionSuppressed();
-    // Back to the block's size, which `viewport` may have changed meanwhile.
+    // Back to the block's scale and size, which `viewport` may have changed meanwhile.
+    setViewScale(m_wpeView, m_scale);
     if (wpe_view_get_width(m_wpeView) != static_cast<int>(m_width) || wpe_view_get_height(m_wpeView) != static_cast<int>(m_height))
         resizeView(m_wpeView, static_cast<int>(m_width), static_cast<int>(m_height));
 

@@ -6,6 +6,8 @@ page-world script; everything below holds without one.
 - The view is visible, focused and active, and its input is trusted. `navigator.webdriver` is false.
 - Nothing is composited or painted to a buffer except during `capture` and while the block is presented, while
   animation frames keep their display cadence ([presentation.md](presentation.md), "Pacing").
+- A `capture` renders at its own `scale`: while it takes its frame, `devicePixelRatio` (and `resolution` media
+  queries) are the capture's, and during a `full` one the viewport is the document's size.
 - `webkit.messageHandlers.stencil` and `stencilFrame` exist in the isolated world always, and in the page's
   world only while the `scripts` list holds a page-world script.
 - The screen and the window are never the viewport. The window frame is `x: 80, y: 60`, as wide as the

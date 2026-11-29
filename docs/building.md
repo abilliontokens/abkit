@@ -15,9 +15,9 @@ On macOS it also verifies pixel readback across two WebGL contexts with interlea
 submission, including reading the older context after the newer context completes.
 
 `python3 WebKitBuild/e2e-engine.py OUT_DIR [TEST...]` runs the macOS headless end-to-end tests for capability
-negotiation, Mac key bindings, clipboard isolation, page context menus, live input, and the Web Inspector's
-lifecycle, Mach presentation and menu selection. It compiles a small IOSurface receiver with the system clang
-into a temporary directory; it opens no GUI windows, sends no desktop input and uses no network. Each test
+negotiation, Mac key bindings, clipboard isolation, page context menus, live input, capture resolution, and the
+Web Inspector's lifecycle, Mach presentation and menu selection. It compiles a small IOSurface receiver with the
+system clang into a temporary directory; it opens no GUI windows, sends no desktop input and uses no network. Each test
 has its own host, waits have timeouts, and the suite has a 110-second deadline. Other platforms print a skip.
 Run without `TEST` names for the full suite; the script's usage lists the individual names. The
 `clipboard-system` test is skipped unless `ABKIT_E2E_CLIPBOARD=1`: opting in overwrites the system pasteboard

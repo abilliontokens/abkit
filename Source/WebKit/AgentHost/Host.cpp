@@ -345,7 +345,7 @@ bool readScale(const Json& operation, double& scale, const Reply& reply)
     if (!member || member.isNull())
         return true;
     double number = member.isNumber() ? member.toNumber() : 0;
-    if (!(number >= 0.25 && number <= 8)) {
+    if (!(number >= minScale && number <= maxScale)) {
         reply->invalid("`scale` must be 0.25 to 8 device px per CSS px");
         return false;
     }

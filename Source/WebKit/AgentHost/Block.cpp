@@ -797,15 +797,15 @@ void Block::setViewport(const Json& operation, const Reply& reply)
     double scale = m_scale;
     if (!readScale(operation, scale, reply))
         return;
-    if (scale != m_scale) {
-        m_scale = scale;
-        setViewScale(m_wpeView, m_scale);
-    }
+    m_scale = scale;
     m_width = static_cast<unsigned>(roundedWidth);
     m_height = static_cast<unsigned>(roundedHeight);
-    // A capture of the whole document has the view at another size for a moment, and puts this one back.
-    if (!m_capture)
+    // A capture has the view at its own scale (and a capture of the whole document at another size) for a moment,
+    // and puts these back.
+    if (!m_capture) {
+        setViewScale(m_wpeView, m_scale);
         resizeView(m_wpeView, static_cast<int>(m_width), static_cast<int>(m_height));
+    }
     applyIdentity();
     reply->ok();
 }

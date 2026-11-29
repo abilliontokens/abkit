@@ -80,8 +80,12 @@ private:
 
 using Reply = std::shared_ptr<Responder>;
 
-// The `scale` member of `open` and `viewport` (device pixels per CSS pixel, 0.25 to 8), left as it is when
-// missing. Returns false after refusing the request.
+// The scales a block renders at (device pixels per CSS pixel).
+constexpr double minScale = 0.25;
+constexpr double maxScale = 8;
+
+// The `scale` member of `open` and `viewport` (device pixels per CSS pixel, `minScale` to `maxScale`), left as it
+// is when missing. Returns false after refusing the request.
 bool readScale(const Json& operation, double& scale, const Reply&);
 
 class Host {

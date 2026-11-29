@@ -90,7 +90,7 @@ A block is one web view. Ids are positive integers, never reused in a process. E
 | `scripts` | `scripts`: `[{"source","world","frames":"main"\|"all","at":"start"\|"end"}]`, replacing the list | `{}` |
 | `input` | `events`: steps `mouse` (`action` `move`\|`down`\|`up`, `x`, `y`, `button`, `clicks`, `mods`), `wheel` (`x`, `y`, `dx`, `dy`, `mods`), `key` (`action`, `key`, `code`, `mods`), `text` (`text`); `live` (boolean) | `{}` two frames after the last step. With `"live": true` (a user's input, forwarded by the client that shows the page) the steps go to the view at once, in order, with no round trips through the page between them, and `{}` comes once they went |
 | `edit` | `action`: `copy`, `cut`, `paste`, `selectAll`, `undo`, `redo` | `{}` |
-| `capture` | `format` (`png`, `jpeg`), `quality`, `scale`, `rect` (`{x,y,width,height}`), `full` | `{"data","mime","width","height"}` |
+| `capture` | `format` (`png`, `jpeg`), `quality`, `scale` (image px per CSS px, default 1: the page renders the capture at it, whatever the block's own scale, as near as it renders (0.25..8, at most 16384 px a side) and the image is scaled the rest of the way), `rect` (`{x,y,width,height}`), `full` | `{"data","mime","width","height"}` |
 | `dialogs` | `policy`: `default` (alerts and beforeunload accepted, confirm and prompt held), `accept`, `dismiss` | `{}` |
 | `dialog` | `accept`, `text` | `{}`; `failed` when no dialog is held |
 | `files` | `paths` (array, or `null`) | `{}`; answers a held chooser or presets the next one |

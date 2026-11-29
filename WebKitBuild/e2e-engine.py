@@ -3,13 +3,15 @@
 
 Usage: e2e-engine.py ENGINE_DIR [TEST...]
 
-Tests: welcome keys clipboard-private clipboard-system context-menu live inspect
-       inspector-menu
+Tests: welcome keys clipboard-private clipboard-system context-menu live
+       capture-scale inspect inspector-menu
 
 No network, GUI windows, or input to the user's desktop. The system clipboard test
 is skipped unless ABKIT_E2E_CLIPBOARD=1; it restores the previous plain text, not
 other pasteboard formats. All other tests leave the system pasteboard untouched.
 """
+import base64
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,9 @@ document.addEventListener('contextmenu', event => {
     if (event.target.id === 'prevent') event.preventDefault();
 });
 </script>"""
+# A black square on white, its edges on whole CSS px.
+SQUARE = """<!doctype html><style>body { margin: 0; background: #fff; }
+div { position: absolute; left: 100px; top: 100px; width: 20px; height: 20px; background: #000; }</style><div></div>"""
 
 
 def require(condition, message):
@@ -145,9 +150,9 @@ class Host:
     def evaluate(self, block, function, **fields):
         return self.call("eval", block=block, function=function, **fields).get("value")
 
-    def page(self):
-        block = self.call("open", url="about:blank", width=800, height=600)["block"]
-        self.call("goto", block=block, url="data:text/html," + quote(PAGE))
+    def page(self, html=PAGE, **fields):
+        block = self.call("open", url="about:blank", width=800, height=600, **fields)["block"]
+        self.call("goto", block=block, url="data:text/html," + quote(html))
         deadline = time.monotonic() + remaining()
         while time.monotonic() < deadline:
             events = self.events(block, wait=True, timeout=max(0.01, deadline - time.monotonic()))
@@ -414,6 +419,29 @@ def present_inspector(host, block, receiver):
     return inspector, frame
 
 
+def png_rows(data):
+    """A capture's PNG as rows of (r, g, b) tuples, by smoke-engine.py's decoder."""
+    spec = importlib.util.spec_from_file_location("smoke_engine", Path(__file__).resolve().with_name("smoke-engine.py"))
+    smoke = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(smoke)
+    return smoke.png_rows(data)
+
+
+def test_capture_scale(executable, helper):
+    with Host(executable) as host:
+        # A page shown small (in a picture in picture) renders a quarter px per CSS px.
+        block = host.page(SQUARE, scale=0.25)
+        shot = host.call("capture", block=block, format="png", scale=2,
+                         rect={"x": 90, "y": 90, "width": 40, "height": 40})
+        require((shot["width"], shot["height"]) == (80, 80), f"capture is {shot['width']}x{shot['height']}")
+        row = png_rows(base64.b64decode(shot["data"]))[40]
+        # Rendered at 2 px per CSS px, the square's left edge (CSS px 100, image px 20) steps from white to black in
+        # one pixel; the page's own frame scaled up would ramp over 8.
+        require(min(row[19]) >= 240 and max(row[20]) <= 15, f"blurred edge: {row[16:24]}")
+        eventually(lambda: host.evaluate(block, "() => devicePixelRatio") == 0.25, "the block's own scale again")
+    return "a page at 0.25 px per CSS px captured at 2 has one-pixel edges, and its scale back"
+
+
 def test_inspect(executable, helper):
     with Presentation(helper) as receiver, Host(executable) as host:
         block = host.page()
@@ -475,6 +503,7 @@ TESTS = {
     "clipboard-system": test_clipboard_system,
     "context-menu": test_context_menu,
     "live": test_live,
+    "capture-scale": test_capture_scale,
     "inspect": test_inspect,
     "inspector-menu": test_inspector_menu,
 }
