@@ -119,9 +119,10 @@ if [ -z "$XWIN_DIR" ]; then
 			xwin=$here/tools/xwin
 		fi
 		rm -rf "$XWIN_DIR"
+		# Microsoft's download servers drop a connection now and then: xwin retries none by default.
 		xwin_sdk() {
 			"$xwin" --accept-license --cache-dir "$here/xwin-cache" --arch x86_64,aarch64 \
-				--sdk-version "$sdk_version" --crt-version "$crt_version" "$@"
+				--sdk-version "$sdk_version" --crt-version "$crt_version" --http-retry 5 "$@"
 		}
 		# xwin splats its packages in parallel, and each SDK headers or libs package links
 		# sdk/include/$sdk_version or sdk/lib/$sdk_version to . once it finds the link missing,
