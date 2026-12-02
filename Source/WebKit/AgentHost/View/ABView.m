@@ -316,17 +316,27 @@ static NSString *modifierKey(unsigned short keyCode, NSEventModifierFlags *flag)
 
 - (void)scrollWheel:(NSEvent *)event
 {
-    CGFloat unit = event.hasPreciseScrollingDeltas ? 1 : pixelsPerWheelLine;
+    NSEventPhase phase = event.phase;
+    NSEventPhase momentum = event.momentumPhase;
+    if (phase == NSEventPhaseMayBegin)
+        return;
     NSPoint point = [self pagePoint:event];
+    NSArray *mods = modifiersOf(event);
+    BOOL notch = phase == NSEventPhaseNone && momentum == NSEventPhaseNone;
+    CGFloat unit = event.hasPreciseScrollingDeltas ? 1 : pixelsPerWheelLine;
     // AppKit's deltas say where the content moves; the page's wheel deltas say where the view scrolls.
-    [self send:@{
-        @"type": @"wheel",
-        @"x": @(point.x),
-        @"y": @(point.y),
-        @"dx": @(-event.scrollingDeltaX * unit),
-        @"dy": @(-event.scrollingDeltaY * unit),
-        @"mods": modifiersOf(event),
-    }];
+    CGFloat dx = -event.scrollingDeltaX * unit;
+    CGFloat dy = -event.scrollingDeltaY * unit;
+    if (notch) {
+        [self send:@{ @"type": @"wheel", @"x": @(point.x), @"y": @(point.y), @"dx": @(dx), @"dy": @(dy), @"precise": @NO, @"mods": mods }];
+        return;
+    }
+    BOOL ended = (phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) || (momentum & (NSEventPhaseEnded | NSEventPhaseCancelled));
+    if (!ended || dx || dy)
+        [self send:@{ @"type": @"wheel", @"x": @(point.x), @"y": @(point.y), @"dx": @(dx), @"dy": @(dy), @"mods": mods }];
+    // The gesture ended: the engine flings from its last steps and leaves its user scroll state.
+    if (ended)
+        [self send:@{ @"type": @"wheel", @"x": @(point.x), @"y": @(point.y), @"stop": @YES, @"mods": mods }];
 }
 
 - (void)key:(NSEvent *)event action:(NSString *)action

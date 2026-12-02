@@ -44,11 +44,20 @@ namespace AgentHost {
 // comes once they went. The engine's queues keep their order for the page; no
 // script runs in it, so a stream of moves and wheel steps costs the page
 // nothing but the events themselves.
+//
+// A wheel step is a precise step of a scroll gesture by default (`dx`/`dy`
+// in CSS px, positive scrolls the view down/right). `"precise": false` is a
+// step outside any gesture (mouse wheel notches, or a device without phases),
+// still in px at 40 per line. `"stop": true` ends the gesture (the fingers
+// lifted or their momentum ran out) and carries no distance: the engine then
+// flings from the gesture's last steps, and leaves its user scroll state.
 
 // How long a step waits for the page (a page held by a dialog answers nothing).
 static constexpr unsigned patience = 500;
 // The engine multiplies precise scroll deltas by this.
 static constexpr double scrollMultiplier = 2.5;
+// The engine scrolls a line per non-precise wheel tick, this many px.
+static constexpr double pixelsPerWheelLine = 40;
 static const char settleScript[] = "await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));";
 
 struct Block::InputStep {
@@ -58,6 +67,9 @@ struct Block::InputStep {
     double y { 0 };
     double deltaX { 0 };
     double deltaY { 0 };
+    // A wheel step outside a gesture, and the end of a gesture.
+    bool precise { true };
+    bool stop { false };
     // WPE_BUTTON_*, and the bit of the button among the pressed ones.
     unsigned button { 0 };
     unsigned buttonBit { 0 };
@@ -109,6 +121,19 @@ static bool readModifiers(const Json& step, unsigned& modifiers, std::string& er
             return false;
         }
     }
+    return true;
+}
+
+static bool readBool(const Json& step, const char* name, bool& value, std::string& error)
+{
+    auto member = step.get(name);
+    if (!member || member.isNull())
+        return true;
+    if (!member.isBoolean()) {
+        error = std::string("`") + name + "` must be a boolean";
+        return false;
+    }
+    value = member.toBoolean();
     return true;
 }
 
@@ -174,6 +199,7 @@ void Block::input(const Json& operation, const Reply& reply)
             step.kind = InputStep::Kind::Wheel;
             if (!readNumber(entry, "x", true, step.x, error) || !readNumber(entry, "y", true, step.y, error)
                 || !readNumber(entry, "dx", false, step.deltaX, error) || !readNumber(entry, "dy", false, step.deltaY, error)
+                || !readBool(entry, "precise", step.precise, error) || !readBool(entry, "stop", step.stop, error)
                 || !readModifiers(entry, step.modifiers, error)) {
                 reply->invalid(error);
                 return;
@@ -287,8 +313,14 @@ void Block::sendInput(const InputStep& step)
         break;
     case InputStep::Kind::Wheel:
         // The engine's wheel deltas say how the content moves, the protocol's how the view does.
-        event = wpe_event_scroll_new(view, WPE_INPUT_SOURCE_MOUSE, time, static_cast<WPEModifiers>(step.modifiers | m_pressedButtons),
-            -step.deltaX / scrollMultiplier, -step.deltaY / scrollMultiplier, TRUE, FALSE, step.x, step.y);
+        if (step.stop) {
+            event = wpe_event_scroll_new(view, WPE_INPUT_SOURCE_MOUSE, time, static_cast<WPEModifiers>(step.modifiers | m_pressedButtons),
+                0, 0, TRUE, TRUE, step.x, step.y);
+        } else {
+            double divisor = step.precise ? scrollMultiplier : pixelsPerWheelLine;
+            event = wpe_event_scroll_new(view, WPE_INPUT_SOURCE_MOUSE, time, static_cast<WPEModifiers>(step.modifiers | m_pressedButtons),
+                -step.deltaX / divisor, -step.deltaY / divisor, step.precise ? TRUE : FALSE, FALSE, step.x, step.y);
+        }
         break;
     case InputStep::Kind::Key:
         event = wpe_event_keyboard_new(step.pressed ? WPE_EVENT_KEYBOARD_KEY_DOWN : WPE_EVENT_KEYBOARD_KEY_UP, view, WPE_INPUT_SOURCE_KEYBOARD, time,
