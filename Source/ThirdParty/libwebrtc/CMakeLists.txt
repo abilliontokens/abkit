@@ -3087,8 +3087,11 @@ if (APPLE)
         Source/third_party/libyuv/include
     )
 
-    # yasm only assembles the x86 libvpx sources below.
-    if (WTF_CPU_X86_64)
+    # yasm only assembles the x86 libvpx sources below. A cross-compiled build
+    # cannot run a yasm built for its target, so it runs the host's.
+    if (WTF_CPU_X86_64 AND CMAKE_CROSSCOMPILING)
+        find_program(YASM_EXECUTABLE yasm REQUIRED)
+    elseif (WTF_CPU_X86_64)
         add_executable(yasm
             Source/third_party/yasm/x86cpu.c
             Source/third_party/yasm/nasm-version.c
@@ -3678,6 +3681,12 @@ if (WTF_CPU_X86_64)
         # build. Other ports assemble them as ASM_NASM sources of the vpx
         # target instead.
         set(vpx_ASSEMBLY_OBJECTS "")
+        # The yasm target, or the host's when cross-compiling.
+        if (CMAKE_CROSSCOMPILING)
+            set(_yasm ${YASM_EXECUTABLE})
+        else ()
+            set(_yasm yasm)
+        endif ()
         set(_yasm_include_flags
             -I${CMAKE_CURRENT_SOURCE_DIR}/Source/third_party/libvpx/source/config/mac/x64/
             -I${CMAKE_CURRENT_SOURCE_DIR}/Source/third_party/libvpx/source/libvpx/
@@ -3690,13 +3699,13 @@ if (WTF_CPU_X86_64)
             add_custom_command(
                 OUTPUT ${_asm_object}
                 COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/vpx-asm
-                COMMAND $<TARGET_FILE:yasm>
+                COMMAND ${_yasm}
                     -f macho64
                     ${_yasm_include_flags}
                     -o ${_asm_object}
                     ${CMAKE_CURRENT_SOURCE_DIR}/${_asm}
                 MAIN_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/${_asm}
-                DEPENDS yasm
+                DEPENDS ${_yasm}
                 COMMENT "Assembling ${_asm}"
                 VERBATIM)
             list(APPEND vpx_ASSEMBLY_OBJECTS ${_asm_object})
