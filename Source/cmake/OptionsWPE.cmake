@@ -25,6 +25,12 @@ if (APPLE)
     # EGL and GLES the compositor draws with. Its Metal backend and WTF's
     # Darwin sources are Objective-C++.
     WEBKIT_ENABLE_LANGUAGE(OBJC OBJCXX)
+    # WebKitCompilerFlags mirrored WebKit's C and C++ flags into CMAKE_OBJC_FLAGS
+    # and CMAKE_OBJCXX_FLAGS before these languages were on, as variables that
+    # hide the cache's: the toolchain's flags (*_FLAGS_INIT) and the user's go
+    # after them, as for C and C++.
+    set(CMAKE_OBJC_FLAGS "${CMAKE_OBJC_FLAGS} $CACHE{CMAKE_OBJC_FLAGS}")
+    set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} $CACHE{CMAKE_OBJCXX_FLAGS}")
     set(USE_ANGLE_EGL ON)
     # The system's ICU (libicucore) exports its functions unversioned.
     add_definitions(-DU_DISABLE_RENAMING=1)
