@@ -811,6 +811,12 @@ function(_WEBKIT_ADD_CODE_SIGN _target)
     if (_skip_codesign)
         return ()
     endif ()
+    # Only macOS has codesign. A build cross-compiled from another system signs
+    # its products when it packages them (WebKitBuild/package-engine.sh), and
+    # ld64.lld signs arm64 ones ad hoc as it links them.
+    if (NOT CMAKE_HOST_APPLE)
+        return ()
+    endif ()
     get_target_property(_identity ${_target} CODE_SIGN_IDENTITY)
     if (NOT _identity)
         set(_identity ${WEBKIT_CODE_SIGN_IDENTITY})
