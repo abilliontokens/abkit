@@ -557,7 +557,12 @@ bool AcceleratedSurface::RenderTargetIOSurface::initialize()
 
     glGenTextures(1, &m_texture);
     glBindTexture(m_textureTarget, m_texture);
-    if (!eglBindTexImage(eglDisplay, m_pbuffer, EGL_BACK_BUFFER)) {
+    bool boundToTexture = eglBindTexImage(eglDisplay, m_pbuffer, EGL_BACK_BUFFER);
+    // This is the compositor's context, which Skia draws with and whose texture bindings Skia
+    // caches: the bind above replaces one it believes is still there, so without the reset its
+    // next draw of that texture samples this new, empty target instead of a tile.
+    display.skiaGrContext()->resetContext(kTextureBinding_GrGLBackendState);
+    if (!boundToTexture) {
         WTFLogAlways("Failed to bind an IOSurface to a texture: %s", GLContext::lastErrorString());
         return false;
     }
