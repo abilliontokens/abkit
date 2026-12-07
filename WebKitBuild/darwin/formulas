@@ -1,0 +1,30 @@
+# The Homebrew formulas the macOS engine is built against, which build-engine.sh pours, with their
+# runtime dependencies, into the sysroot it cross-compiles against (bottles.py). The macOS SDK
+# provides the rest: libxml2, libxslt, zlib, libffi and the system's ICU.
+
+# darwin/build-deps.sh: libsoup and the BoringSSL TLS backend.
+brotli
+glib
+libnghttp2
+libpsl
+sqlite
+zstd
+
+# The engine.
+fontconfig
+freetype
+gettext
+gstreamer
+harfbuzz
+icu4c
+jpeg-turbo
+jpeg-xl
+libavif
+libepoxy
+libpng
+libxkbcommon
+little-cms2
+openssl@3
+webp
+woff2
+curl

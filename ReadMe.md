@@ -59,7 +59,8 @@ client in a hundred lines.
 
 ## Building and installing
 
-On a Mac with Homebrew:
+On a Mac with Homebrew's llvm, lld, cmake, ninja, pkgconf, gperf, yasm and glib (the engine is cross-compiled the same way
+on Linux, as CI builds it):
 
 ```sh
 WebKitBuild/darwin/build-engine.sh darwin-arm64 WebKitBuild/engine

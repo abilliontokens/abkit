@@ -1,6 +1,13 @@
 #!/bin/sh
-# Configures the WPE port for a macOS host with every Linux-only piece off.
-# Usage: configure-wpe-darwin.sh [extra cmake args]
+# Configures the WPE port for macOS on arm64 or x86_64, with every Linux-only
+# piece off, into WebKitBuild/wpe-darwin-ARCH: cross-compiled from a Linux or
+# macOS host with clang (darwin/toolchain.cmake) against the macOS SDK and the
+# Homebrew bottles darwin/build-engine.sh fetches and pours.
+# Usage: configure-wpe-darwin.sh arm64|x86_64 [extra cmake args]
+# Environment, as darwin/build-engine.sh sets it: WEBKIT_DARWIN_SDK,
+# WEBKIT_DARWIN_PREFIX (the poured bottles), WEBKIT_DARWIN_DEPS
+# (darwin/build-deps.sh's prefix), WEBKIT_DARWIN_PKG_CONFIG_LIBDIR (where the
+# prefix's .pc files are), WEBKIT_LLVM_BIN and MACOSX_DEPLOYMENT_TARGET.
 #
 # On, as in Safari: media, Web Audio, MediaStream, WebRTC, MSE, WebCodecs
 # (GStreamer from Homebrew, without its GL sink, and the bundled libwebrtc),
@@ -33,27 +40,37 @@
 # do in Safari, but it claims no key system: the media engine has no path from a
 # legacy CDM session to a decryptor.
 #
-# libsoup comes from WebKitBuild/darwin/prefix (darwin/build-deps.sh), ahead
-# of Homebrew's: it has Brotli and sends the HTTP/2 preface and the header
-# order Safari sends. Its cached location is forgotten on every run, so a
-# build directory first configured against Homebrew's libsoup moves over.
+# libsoup comes from darwin/build-deps.sh's prefix, ahead of Homebrew's: it has
+# Brotli and sends the HTTP/2 preface and the header order Safari sends.
+#
+# The two things the build needs from Apple tools that run on macOS only, ANGLE's
+# internal Metal shaders and the MIG stubs of WTF's Mach exception handler, come
+# compiled ahead from darwin/apple-tools (darwin/apple-tools.sh).
 set -e
-root=$(cd "$(dirname "$0")/.." && pwd)
-[ -f "$root/WebKitBuild/darwin/prefix/lib/pkgconfig/libsoup-3.0.pc" ] || { echo "run WebKitBuild/darwin/build-deps.sh first" >&2; exit 1; }
-# /opt/homebrew on arm64 Macs, /usr/local on Intel ones and for darwin/x86-homebrew.py's
-# bottles (HOMEBREW_PREFIX, without a brew); keg-only formulas sit under opt/.
-brew=${HOMEBREW_PREFIX:-$(brew --prefix)}
-# x86_64 targets Nehalem (SSE4.2, POPCNT, no AVX), Bun's baseline; code for later extensions is
-# picked at run time. Under Rosetta (darwin/build-engine.sh) uname says x86_64 too.
-cflags=
-case $(uname -m) in
-x86_64) cflags=-march=nehalem ;;
+arch=$1
+case $arch in
+arm64|x86_64) shift ;;
+*) echo "usage: $0 arm64|x86_64 [extra cmake args]" >&2; exit 2 ;;
 esac
-exec cmake -S "$root" -B "$root/WebKitBuild/wpe-darwin" -G Ninja \
-	-U 'Soup3_*' -U 'PC_Soup3*' -U 'pkgcfg_lib_PC_Soup3*' \
-	-DPORT=WPE -DCMAKE_OSX_SYSROOT=macosx -DCMAKE_BUILD_TYPE=Release \
-	-DCMAKE_C_FLAGS="$cflags" -DCMAKE_CXX_FLAGS="$cflags" -DCMAKE_OBJC_FLAGS="$cflags" -DCMAKE_OBJCXX_FLAGS="$cflags" \
-	-DCMAKE_PREFIX_PATH="$root/WebKitBuild/darwin/prefix;$brew;$brew/opt/icu4c;$brew/opt/sqlite;$brew/opt/curl;$brew/opt/openssl@3" \
+root=$(cd "$(dirname "$0")/.." && pwd)
+deps=$WEBKIT_DARWIN_DEPS
+prefix=$WEBKIT_DARWIN_PREFIX
+[ -f "$deps/lib/pkgconfig/libsoup-3.0.pc" ] || { echo "run WebKitBuild/darwin/build-engine.sh, or set its environment and run darwin/build-deps.sh first" >&2; exit 1; }
+apple_tools=$root/WebKitBuild/darwin/apple-tools
+# Keg-only formulas sit under opt/; the .pc files the prefix links and the macOS libraries' are
+# where Homebrew's pkg-config looks by default. OpenSSL is openssl@3, the formula darwin/formulas
+# names: openssl@4, which other formulas depend on, is linked into the prefix too.
+export PKG_CONFIG_LIBDIR="$WEBKIT_DARWIN_PKG_CONFIG_LIBDIR"
+exec cmake -S "$root" -B "$root/WebKitBuild/wpe-darwin-$arch" -G Ninja \
+	-DCMAKE_TOOLCHAIN_FILE="$root/WebKitBuild/darwin/toolchain.cmake" \
+	-DWEBKIT_DARWIN_ARCH="$arch" -DWEBKIT_DARWIN_SDK="$WEBKIT_DARWIN_SDK" \
+	-DWEBKIT_DARWIN_PREFIX="$prefix" -DWEBKIT_DARWIN_DEPS="$deps" -DWEBKIT_LLVM_BIN="$WEBKIT_LLVM_BIN" \
+	-DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+	-DANGLE_METAL_INTERNAL_SHADERS="$apple_tools/mtl_internal_shaders_autogen.metallib" \
+	-DWTF_MACH_EXCEPTIONS_STUBS="$apple_tools" \
+	-DPORT=WPE -DCMAKE_BUILD_TYPE=Release \
+	-DCMAKE_PREFIX_PATH="$deps;$prefix;$prefix/opt/icu4c;$prefix/opt/sqlite;$prefix/opt/curl;$prefix/opt/openssl@3" \
+	-DOPENSSL_ROOT_DIR="$prefix/opt/openssl@3" \
 	-DENABLE_TOOLS=OFF -DENABLE_API_TESTS=OFF -DENABLE_LAYOUT_TESTS=OFF -DENABLE_MINIBROWSER=OFF \
 	-DENABLE_DOCUMENTATION=OFF -DENABLE_INTROSPECTION=OFF -DENABLE_JOURNALD_LOG=OFF \
 	-DENABLE_WPE_PLATFORM_DRM=OFF -DENABLE_WPE_PLATFORM_WAYLAND=OFF -DENABLE_WPE_PLATFORM_HEADLESS=ON \

@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""Pours Homebrew's last x86_64 macOS bottles of FORMULA... and their runtime dependencies into PREFIX.
+"""Pours Homebrew's macOS bottles of FORMULA... and their runtime dependencies into PREFIX, the sysroot
+the macOS engine is cross-compiled against (build-engine.sh), on Linux or macOS alike.
 
-Homebrew no longer builds Intel macOS bottles and its installer refuses Intel Macs, but the bottles it
-built until then (tag `sonoma` and older) stay on ghcr.io. For each formula this takes the newest
-version that has one and pours it as `brew install` would: unpacked into PREFIX/Cellar, Homebrew's
-placeholders relocated to PREFIX (text files and Mach-O load commands, re-signed ad hoc), its
-.bottle/etc and .bottle/var copied into PREFIX, PREFIX/opt/NAME pointing at it and, unless the
-formula is keg-only, its files linked into PREFIX. Post-install steps do not run. A formula already
-poured at that version is left alone. The .pc files Homebrew keeps for macOS's own libraries (libffi,
-zlib, ...) come from the Mac's Homebrew (HOMEBREW_REPOSITORY, else `brew --repository`).
+For each formula this takes the newest version bottled for ARCH on macOS MACOS or older (Homebrew's
+arm64 bottles are current; it stopped building Intel bottles after `sonoma`, whose bottles stay on
+ghcr.io) and, of that version, the bottle of the newest such macOS. It pours it as `brew install`
+would: unpacked into PREFIX/Cellar, Homebrew's placeholders relocated to PREFIX (text files and
+Mach-O load commands; the load commands and the build metadata, .pc, .cmake and .la files, that
+name the prefix the bottle was built for, /opt/homebrew or /usr/local, are moved to PREFIX too), its
+.bottle/etc and .bottle/var copied into PREFIX,
+PREFIX/opt/NAME pointing at it and, unless the formula is keg-only, its files linked into PREFIX.
+Post-install steps do not run, and nothing poured is run or re-signed: the build only reads it, and
+package-engine.sh signs what it ships. A formula already poured at that version is left alone.
 
-build-engine.sh pours the Brewfile this way to build darwin-x64 on an Apple-silicon Mac, with PREFIX
-/usr/local: the prefix the bottles were built for, which the ones Homebrew could not make relocatable
-need.
+Mach-O load commands are read and rewritten with LLVM's llvm-otool and llvm-install-name-tool, from
+$WEBKIT_LLVM_BIN or PATH.
 
-Usage: x86-homebrew.py PREFIX FORMULA...
+Usage: bottles.py --arch arm64|x86_64 --macos MAJOR PREFIX FORMULA...
 
-Fails when a formula (or a runtime dependency) has no x86_64 macOS bottle at all, when a download does
-not match its digest, or when install_name_tool or codesign fails.
+Fails when a formula (or a runtime dependency) has no bottle for ARCH on macOS MAJOR or older, when a
+download does not match its digest, or when llvm-install-name-tool fails.
 """
 
+import argparse
 import concurrent.futures
 import hashlib
 import json
@@ -29,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -39,8 +43,10 @@ AUTHORIZATION = "Bearer QQ=="
 INDEX = "application/vnd.oci.image.index.v1+json"
 LINKED = ("bin", "sbin", "include", "lib", "share", "etc", "Frameworks")
 MACHO_MAGICS = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf"}
-# Versions tried per formula, newest first, before giving up on finding an x86_64 bottle.
+# Versions tried per formula, newest first, before giving up on finding a bottle.
 MAX_TRIES = 60
+# The architecture as the bottle manifests name it, and the prefix Homebrew builds for it.
+ARCHES = {"arm64": ("arm64", "/opt/homebrew"), "x86_64": ("amd64", "/usr/local")}
 
 
 def fetch(url, accept=None):
@@ -73,8 +79,15 @@ def tag_key(tag):
     return parts, int(match[2] or 0), int(match[3] or 0)
 
 
-def newest_x86_bottle(name):
-    """(tag, bottle digest, tab) of the newest version of NAME with an x86_64 macOS bottle, or None."""
+def macos_major(manifest):
+    """The macOS major version a bottle manifest was built for (`macOS 26`), 0 for an `.all` bottle."""
+    match = re.search(r"\d+", (manifest.get("platform") or {}).get("os.version", ""))
+    return int(match[0]) if match else 0
+
+
+def newest_bottle(name, arch, macos):
+    """(tag, bottle digest, tab) of the newest version of NAME bottled for ARCH on macOS MACOS or older,
+    or None."""
     listing = fetch(f"{REGISTRY}/{image(name)}/tags/list?n=100000")
     if not listing:
         return None
@@ -84,28 +97,29 @@ def newest_x86_bottle(name):
         index = fetch(f"{REGISTRY}/{image(name)}/manifests/{tag}", INDEX)
         if not index:
             continue
-        # Either built for x86_64 macOS or for every system (a `.all` bottle, without a platform).
+        # Either built for ARCH on a macOS no newer than MACOS or for every system (an `.all` bottle,
+        # without a platform).
         bottles = [
             manifest for manifest in json.loads(index).get("manifests", [])
             if "sh.brew.tab" in manifest.get("annotations", {}) and (
-                (manifest.get("platform") or {}).get("os") == "darwin" and manifest["platform"].get("architecture") == "amd64"
+                (manifest.get("platform") or {}).get("os") == "darwin"
+                and manifest["platform"].get("architecture") == ARCHES[arch][0]
+                and 0 < macos_major(manifest) <= macos
                 or manifest["annotations"].get("org.opencontainers.image.ref.name", "").endswith(".all"))
         ]
         if bottles:
-            # The newest macOS the version was bottled for.
-            bottle = max(bottles, key=lambda manifest: tag_key((manifest.get("platform") or {}).get("os.version", "0").split()[-1]))
-            annotations = bottle["annotations"]
+            annotations = max(bottles, key=macos_major)["annotations"]
             return tag, annotations["sh.brew.bottle.digest"], json.loads(annotations["sh.brew.tab"])
     return None
 
 
-def resolve(requested, aliases, catalog_names):
-    """Every formula to pour, newest x86_64 bottles: the requested ones and their runtime dependencies,
-    and how each requested name resolved.
+def resolve(requested, aliases, catalog_names, arch, macos):
+    """Every formula to pour, each its newest bottle: the requested ones and their runtime
+    dependencies, and how each requested name resolved.
 
     An alias names the current formula, which for a versioned one (icu4c is icu4c@79) can postdate
-    Homebrew's last Intel bottles; it then stands for the version the other formulas depend on, or
-    else the newest version that has one."""
+    the bottles that may be poured (Intel's); it then stands for the version the other formulas
+    depend on, or else the newest version that has one."""
     formulas = {}
     chosen = {}
 
@@ -115,7 +129,7 @@ def resolve(requested, aliases, catalog_names):
             while pending:
                 names = sorted({name for name in pending if name not in formulas})
                 pending = []
-                for name, bottle in zip(names, pool.map(newest_x86_bottle, names)):
+                for name, bottle in zip(names, pool.map(lambda name: newest_bottle(name, arch, macos), names)):
                     formulas[name] = None
                     if bottle:
                         tag, digest, tab = bottle
@@ -139,14 +153,14 @@ def resolve(requested, aliases, catalog_names):
                     siblings = [candidate]
                     break
         if not siblings:
-            sys.exit(f"x86-homebrew: no version of {name} has an x86_64 macOS bottle")
+            sys.exit(f"bottles: no version of {name} has a bottle for {arch} on macOS {macos} or older")
         chosen[name] = max(siblings, key=lambda other: tag_key(other.split("@")[1] if "@" in other else "0"))
 
     missing = [name for name, formula in formulas.items() if formula is None and name in {
         dependency["full_name"] for formula in formulas.values() if formula
         for dependency in formula["tab"].get("runtime_dependencies") or []}]
     if missing:
-        sys.exit(f"x86-homebrew: no x86_64 macOS bottle of {', '.join(missing)}, which others depend on")
+        sys.exit(f"bottles: no bottle for {arch} on macOS {macos} or older of {', '.join(missing)}, which others depend on")
     return {name: formula for name, formula in formulas.items() if formula}, chosen
 
 
@@ -158,7 +172,7 @@ def download(name, digest, cache):
         subprocess.run(["curl", "-fsSL", "--retry", "4", "-H", f"Authorization: {AUTHORIZATION}",
                         "-o", str(partial), f"{REGISTRY}/{image(name)}/blobs/sha256:{digest}"], check=True)
         if hashlib.sha256(partial.read_bytes()).hexdigest() != digest:
-            sys.exit(f"x86-homebrew: the bottle of {name} does not match its digest {digest}")
+            sys.exit(f"bottles: the bottle of {name} does not match its digest {digest}")
         partial.rename(path)
     return path
 
@@ -176,35 +190,46 @@ def is_macho(path):
     return header[:4] in MACHO_MAGICS
 
 
-def relocate_macho(path, replace):
-    """Rewrites the load commands of PATH that name a Homebrew placeholder; True if it changed."""
-    commands = subprocess.run(["otool", "-l", str(path)], check=True, capture_output=True, text=True).stdout
+def llvm_tool(name):
+    """The path of an LLVM tool, from $WEBKIT_LLVM_BIN or PATH."""
+    search = os.pathsep.join(filter(None, [os.environ.get("WEBKIT_LLVM_BIN"), os.environ.get("PATH")]))
+    path = shutil.which(name, path=search)
+    if not path:
+        sys.exit(f"bottles: no {name} in $WEBKIT_LLVM_BIN or PATH")
+    return path
+
+
+def relocate_macho(path, relocate, otool, install_name_tool):
+    """Rewrites the load commands of PATH that RELOCATE changes."""
+    commands = subprocess.run([otool, "-l", str(path)], check=True, capture_output=True, text=True).stdout
     arguments = []
     command = None
     for line in commands.splitlines():
         line = line.strip()
         if line.startswith("cmd "):
             command = line.split()[1]
-        elif line.startswith(("name ", "path ")) and "@@HOMEBREW_" in line:
+        elif line.startswith(("name ", "path ")) and command in ("LC_ID_DYLIB", "LC_RPATH", "LC_LOAD_DYLIB",
+                                                                 "LC_LOAD_WEAK_DYLIB", "LC_REEXPORT_DYLIB",
+                                                                 "LC_LOAD_UPWARD_DYLIB"):
             old = line.split(None, 1)[1].rsplit(" (offset", 1)[0]
-            new = replace(old)
+            new = relocate(old)
+            if new == old:
+                continue
             if command == "LC_ID_DYLIB":
                 arguments += ["-id", new]
             elif command == "LC_RPATH":
                 arguments += ["-rpath", old, new]
             else:
                 arguments += ["-change", old, new]
-    if not arguments:
-        return False
-    os.chmod(path, os.stat(path).st_mode | 0o200)
-    subprocess.run(["install_name_tool", *arguments, str(path)], check=True, stderr=subprocess.DEVNULL)
-    return True
+    if arguments:
+        os.chmod(path, os.stat(path).st_mode | 0o200)
+        subprocess.run([install_name_tool, *arguments, str(path)], check=True)
 
 
-def pour(name, formula, archive, prefix):
+def pour(name, formula, archive, prefix, native_prefix, otool, install_name_tool):
     cellar = prefix / "Cellar" / name
     # The digest and keg of the bottle poured last.
-    marker = cellar / ".x86-homebrew"
+    marker = cellar / ".bottles"
     if marker.exists():
         digest, _, version = marker.read_text().partition(" ")
         if digest == formula["digest"] and (cellar / version).is_dir():
@@ -227,9 +252,12 @@ def pour(name, formula, archive, prefix):
         "@@HOMEBREW_JAVA@@": str(prefix / "opt" / "openjdk" / "libexec" / "openjdk.jdk" / "Contents" / "Home"),
     }
 
-    def replace(text):
+    def relocate(text):
         for placeholder, value in placeholders.items():
             text = text.replace(placeholder, value)
+        # A bottle Homebrew could not make relocatable names the prefix it was built for.
+        if text.startswith(native_prefix + "/"):
+            text = str(prefix) + text[len(native_prefix):]
         return text
 
     for relative in formula["tab"].get("changed_files") or []:
@@ -246,11 +274,24 @@ def pour(name, formula, archive, prefix):
             path.write_bytes(relocated)
             os.chmod(path, mode)
 
+    # A bottle Homebrew could not make relocatable keeps the prefix it was built for, unmarked, in
+    # what builds read too (fontconfig's sysconfdir in its .pc file): that metadata names PREFIX.
+    # Its other files keep it (fonts.conf's font directories), as when it is poured where it was built.
+    native = (native_prefix + "/").encode()
     for directory, _, files in os.walk(keg):
         for file in files:
             path = Path(directory, file)
-            if not path.is_symlink() and is_macho(path) and relocate_macho(path, replace):
-                subprocess.run(["codesign", "--force", "--sign", "-", str(path)], check=True, capture_output=True)
+            if path.is_symlink():
+                continue
+            if is_macho(path):
+                relocate_macho(path, relocate, otool, install_name_tool)
+            elif path.suffix in (".pc", ".cmake", ".la"):
+                data = path.read_bytes()
+                if native in data:
+                    mode = path.stat().st_mode
+                    os.chmod(path, mode | 0o200)
+                    path.write_bytes(data.replace(native, (str(prefix) + "/").encode()))
+                    os.chmod(path, mode)
 
     # What the bottle keeps for the prefix's etc and var, without replacing what is there.
     for kept in ("etc", "var"):
@@ -276,10 +317,15 @@ def link(keg, prefix):
 
 
 def main():
-    if len(sys.argv) < 3:
-        sys.exit("usage: x86-homebrew.py PREFIX FORMULA...")
-    prefix = Path(sys.argv[1]).resolve()
-    requested = sys.argv[2:]
+    parser = argparse.ArgumentParser(description="Pours Homebrew's macOS bottles into a sysroot.")
+    parser.add_argument("--arch", required=True, choices=sorted(ARCHES))
+    parser.add_argument("--macos", required=True, type=int, help="the newest macOS major version a bottle may be built for")
+    parser.add_argument("prefix", type=Path)
+    parser.add_argument("formulas", nargs="+")
+    args = parser.parse_args()
+    prefix = args.prefix.resolve()
+    otool = llvm_tool("llvm-otool")
+    install_name_tool = llvm_tool("llvm-install-name-tool")
 
     catalog = json.loads(fetch(FORMULAE))
     aliases = {}
@@ -289,17 +335,19 @@ def main():
         for alias in (entry.get("aliases") or []) + (entry.get("oldnames") or []):
             aliases[alias] = entry["name"]
 
-    formulas, chosen = resolve(requested, aliases, keg_only.keys())
-    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "abkit-x86-bottles"
+    formulas, chosen = resolve(args.formulas, aliases, keg_only.keys(), args.arch, args.macos)
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "abkit-bottles"
     cache.mkdir(parents=True, exist_ok=True)
     (prefix / "Cellar").mkdir(parents=True, exist_ok=True)
     (prefix / "opt").mkdir(parents=True, exist_ok=True)
 
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         archives = dict(zip(formulas, pool.map(lambda name: download(name, formulas[name]["digest"], cache), formulas)))
+        kegs = dict(zip(formulas, pool.map(
+            lambda name: pour(name, formulas[name], archives[name], prefix, ARCHES[args.arch][1], otool, install_name_tool),
+            formulas)))
 
-    for name, formula in sorted(formulas.items()):
-        keg = pour(name, formula, archives[name], prefix)
+    for name, keg in sorted(kegs.items()):
         opt = prefix / "opt" / name
         if opt.is_symlink() or opt.exists():
             opt.unlink()
@@ -308,15 +356,6 @@ def main():
         if not keg_only.get(name, "@" in name):
             link(keg, prefix)
         print(f"{name} {keg.name}")
-
-    # pkgconf finds the .pc files of the macOS libraries (libffi, zlib, ...) in brew's repository,
-    # which the Homebrew of this Mac has (HOMEBREW_REPOSITORY when brew cannot run, as under sudo).
-    repository = os.environ.get("HOMEBREW_REPOSITORY") or subprocess.run(
-        ["brew", "--repository"], capture_output=True, text=True).stdout.strip()
-    system_pc = Path(repository, "Library", "Homebrew", "os", "mac", "pkgconfig")
-    if not system_pc.is_dir():
-        sys.exit("x86-homebrew: needs Homebrew installed, for the .pc files of the macOS libraries")
-    shutil.copytree(system_pc, prefix / "Homebrew" / "Library" / "Homebrew" / "os" / "mac" / "pkgconfig", dirs_exist_ok=True)
 
     # brew --prefix NAME answers for an alias with the formula it names.
     for name, target in chosen.items():

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Gathers a WPE build into one relocatable engine directory: the library,
-# its helper processes and the injected bundle side by side, where the
+# Gathers a WPE build for macOS into one relocatable engine directory: the
+# library, its helper processes and the injected bundle side by side, where the
 # library looks for them (directoryOfWebKitLibrary()), and ABHost,
 # the program that runs the engine as a browser for a parent process, with
 # its web process extension where it looks for it (extensions/).
@@ -9,23 +9,38 @@
 # from beside the library.
 # The remote inspector's frontend goes beside the library too, where the
 # engine looks for it when there is no install prefix to find it in.
-# Everything else the engine loads by absolute path, from Homebrew or from the
-# build tree, comes along, so the package runs on a machine that has none of it:
-# the dependencies of every Mach-O in it are copied into lib/ and rewired to
-# point at each other there, GStreamer's plugins and the scanner that reads them
-# go in lib/gstreamer-1.0, and the fontconfig configuration the fonts code reads
-# goes in lib/fonts. Runtime lookups of the last two go through
-# useBundledRuntimePathsIfPresent().
-# Every Mach-O is signed last: with the Developer ID that MACOS_SIGN_IDENTITY
-# names (a codesign identity in a keychain codesign searches), with the
-# hardened runtime and a secure timestamp as notarization requires
+# Everything else the engine loads by absolute path, from the poured Homebrew
+# bottles or from the build tree, comes along, so the package runs on a machine
+# that has none of it: the dependencies of every Mach-O in it are copied into
+# lib/ and rewired to point at each other there, GStreamer's plugins and the
+# scanner that reads them go in lib/gstreamer-1.0, and the fontconfig
+# configuration the fonts code reads goes in lib/fonts. Runtime lookups of the
+# last two go through useBundledRuntimePathsIfPresent().
+# It runs on Linux or macOS alike: Mach-O files are read and rewired with LLVM's
+# llvm-otool, llvm-install-name-tool and llvm-strip (from WEBKIT_LLVM_BIN, else
+# PATH) and signed with rcodesign (RCODESIGN, else PATH).
+# Every Mach-O is signed last: with the Developer ID of MACOS_SIGN_P12 (a
+# PKCS #12 file; MACOS_SIGN_P12_PASSWORD its password), with the hardened
+# runtime and a secure timestamp as notarization requires
 # (darwin/notarize-engine.sh), the executables with darwin/entitlements.plist;
 # without it, ad hoc.
-# Usage: [MACOS_SIGN_IDENTITY=IDENTITY] package-engine.sh BUILD_DIR OUT_DIR
+# Usage: package-engine.sh BUILD_DIR OUT_DIR
+# Environment, as darwin/build-engine.sh sets it: WEBKIT_DARWIN_DEPS
+# (darwin/build-deps.sh's prefix) and WEBKIT_DARWIN_PKG_CONFIG_LIBDIR (where the
+# poured bottles' .pc files are).
 set -e
 build=$1
 out=$2
 [ -d "$build/lib" ] && [ -n "$out" ] || { echo "usage: $0 BUILD_DIR OUT_DIR" >&2; exit 2; }
+[ -n "$WEBKIT_DARWIN_DEPS" ] || { echo "$0: set WEBKIT_DARWIN_DEPS (darwin/build-engine.sh does)" >&2; exit 2; }
+llvm=${WEBKIT_LLVM_BIN:+$WEBKIT_LLVM_BIN/}
+otool=${llvm}llvm-otool
+install_name_tool=${llvm}llvm-install-name-tool
+strip=${llvm}llvm-strip
+rcodesign=${RCODESIGN:-rcodesign}
+pkg_config() {
+	PKG_CONFIG_LIBDIR="$WEBKIT_DARWIN_PKG_CONFIG_LIBDIR" pkg-config "$@"
+}
 rm -rf "$out"
 mkdir -p "$out/extensions"
 out=$(cd "$out" && pwd -P)
@@ -37,16 +52,9 @@ cp "$build/bin/extensions/libABHostExtension.so" "$out/extensions/"
 # The viewer shows the host's pages in windows; clients look for it beside the host.
 cp "$build/bin/ABView" "$out/"
 
-remove_signature() {
-	if codesign -d "$1" >/dev/null 2>&1; then
-		codesign --remove-signature "$1"
-	fi
-}
-
 chmod u+w "$out/$library"
-remove_signature "$out/$library"
-strip -x "$out/$library"
-deps=$here/darwin/prefix
+"$strip" -x "$out/$library"
+deps=$WEBKIT_DARWIN_DEPS
 soup=libsoup-3.0.0.dylib
 cp "$deps/lib/$soup" "$deps/lib/gio/modules/libgioboringssl.so" "$out/"
 # WebRTC is a library of its own, which the engine loads from beside itself.
@@ -54,30 +62,28 @@ webrtc=libwebrtc.dylib
 cp "$build/lib/$webrtc" "$out/"
 # The remote inspector's frontend, which the engine loads from beside the library.
 cp "$build/share/inspector.gresource" "$out/"
-linked_soup=$(otool -L "$out/$library" | awk '/libsoup-3\.0/ { print $1 }')
+linked_soup=$("$otool" -L "$out/$library" | awk '/libsoup-3\.0/ { print $1 }')
 chmod u+w "$out/$soup"
-remove_signature "$out/$soup"
-install_name_tool -id "@rpath/$soup" "$out/$soup"
-install_name_tool -change "$linked_soup" "@loader_path/$soup" "$out/$library"
+"$install_name_tool" -id "@rpath/$soup" "$out/$soup"
+"$install_name_tool" -change "$linked_soup" "@loader_path/$soup" "$out/$library"
 dependents="ABWebProcess ABNetworkProcess ABHost libWPEInjectedBundle.so extensions/libABHostExtension.so"
 for file in $dependents; do
 	chmod u+w "$out/$file"
-	remove_signature "$out/$file"
 	# Each finds the library in the engine directory, wherever that is.
-	for rpath in $(otool -l "$out/$file" | awk '/LC_RPATH/ { getline; getline; print $2 }'); do
-		install_name_tool -delete_rpath "$rpath" "$out/$file"
+	for rpath in $("$otool" -l "$out/$file" | awk '/LC_RPATH/ { getline; getline; print $2 }'); do
+		"$install_name_tool" -delete_rpath "$rpath" "$out/$file"
 	done
 	case $file in
-	*/*) install_name_tool -add_rpath @loader_path/.. "$out/$file" ;;
-	*) install_name_tool -add_rpath @loader_path "$out/$file" ;;
+	*/*) "$install_name_tool" -add_rpath @loader_path/.. "$out/$file" ;;
+	*) "$install_name_tool" -add_rpath @loader_path "$out/$file" ;;
 	esac
-	install_name_tool -change "$linked_soup" "@rpath/$soup" "$out/$file"
+	"$install_name_tool" -change "$linked_soup" "@rpath/$soup" "$out/$file"
 done
 # GStreamer finds its plugins by absolute path, so the plugin directory, the
 # scanner that reads them and the libraries they use come along too.
 lib=$out/lib
 mkdir -p "$lib"
-gst_plugins=$(pkg-config --variable=pluginsdir gstreamer-1.0 2>/dev/null || true)
+gst_plugins=$(pkg_config --variable=pluginsdir gstreamer-1.0 2>/dev/null || true)
 if [ -n "$gst_plugins" ] && [ -d "$gst_plugins" ]; then
 	mkdir -p "$lib/gstreamer-1.0"
 	for plugin in "$gst_plugins"/*.dylib "$gst_plugins"/*.so; do
@@ -90,7 +96,7 @@ if [ -n "$gst_plugins" ] && [ -d "$gst_plugins" ]; then
 		*) cp "$plugin" "$lib/gstreamer-1.0/" ;;
 		esac
 	done
-	gst_scanner=$(pkg-config --variable=pluginscannerdir gstreamer-1.0 2>/dev/null || true)
+	gst_scanner=$(pkg_config --variable=pluginscannerdir gstreamer-1.0 2>/dev/null || true)
 	if [ -n "$gst_scanner" ] && [ -x "$gst_scanner/gst-plugin-scanner" ]; then
 		cp "$gst_scanner/gst-plugin-scanner" "$lib/gstreamer-1.0/gst-plugin-scanner"
 	fi
@@ -104,7 +110,7 @@ fi
 mkdir -p "$lib/gio/modules"
 # fontconfig reads fonts.conf, and the conf.d it includes, from the prefix it
 # was built in, so the package carries that configuration too.
-font_config=$(pkg-config --variable=confdir fontconfig 2>/dev/null || true)
+font_config=$(pkg_config --variable=confdir fontconfig 2>/dev/null || true)
 if [ -n "$font_config" ] && [ -f "$font_config/fonts.conf" ]; then
 	mkdir -p "$lib/fonts"
 	cp "$font_config/fonts.conf" "$lib/fonts/"
@@ -116,7 +122,7 @@ else
 fi
 chmod -R u+w "$lib"
 
-# otool -h answers 0 for files that are no object file at all.
+# file(1) tells Mach-O files from the rest without an object tool's errors on the others.
 is_macho() {
 	file -b "$1" | grep -q '^Mach-O'
 }
@@ -124,11 +130,11 @@ is_macho() {
 # What a Mach-O links against, without its own install name. A fat binary names
 # each dependency once per architecture, so the names are deduplicated.
 load_dependencies() {
-	otool -l "$1" | awk '/cmd LC_LOAD_DYLIB|cmd LC_LOAD_WEAK_DYLIB|cmd LC_REEXPORT_DYLIB|cmd LC_LOAD_UPWARD_DYLIB/ { getline; getline; print $2 }' | sort -u
+	"$otool" -l "$1" | awk '/cmd LC_LOAD_DYLIB|cmd LC_LOAD_WEAK_DYLIB|cmd LC_REEXPORT_DYLIB|cmd LC_LOAD_UPWARD_DYLIB/ { getline; getline; print $2 }' | sort -u
 }
 
 file_rpaths() {
-	otool -l "$1" | awk '/LC_RPATH/ { getline; getline; print $2 }' | sort -u
+	"$otool" -l "$1" | awk '/LC_RPATH/ { getline; getline; print $2 }' | sort -u
 }
 
 # A Homebrew path is usually a symlink into the Cellar: pack the real file, so
@@ -195,7 +201,8 @@ map=$(mktemp)
 queue=$(mktemp)
 next=$(mktemp)
 search=$(mktemp)
-trap 'rm -f "$map" "$queue" "$next" "$search"' EXIT
+password=$(mktemp)
+trap 'rm -f "$map" "$queue" "$next" "$search" "$password"' EXIT
 if [ -n "$gst_plugins" ]; then
 	# The plugins name the GStreamer libraries by @rpath, which only their own
 	# prefix can resolve.
@@ -208,13 +215,12 @@ while [ -s "$queue" ]; do
 	while IFS= read -r file; do
 		is_macho "$file" || continue
 		chmod u+w "$file"
-		remove_signature "$file"
 
 		# An install name that still spells out a prefix is a reference to it.
-		install_name=$(otool -D "$file" 2>/dev/null | tail -n +2 | head -n 1)
+		install_name=$("$otool" -D "$file" 2>/dev/null | tail -n +2 | head -n 1)
 		case $install_name in
 		/usr/lib/*|/System/*) ;;
-		/*) install_name_tool -id "@rpath/$(basename "$file")" "$file" ;;
+		/*) "$install_name_tool" -id "@rpath/$(basename "$file")" "$file" ;;
 		esac
 
 		for dependency in $(load_dependencies "$file"); do
@@ -257,7 +263,7 @@ while [ -s "$queue" ]; do
 				pack_file "$real" "$lib/$packed" "$(dirname "$source")"
 			fi
 			if [ "$dependency" != "@rpath/$packed" ]; then
-				install_name_tool -change "$dependency" "@rpath/$packed" "$file"
+				"$install_name_tool" -change "$dependency" "@rpath/$packed" "$file"
 			fi
 		done
 
@@ -265,25 +271,35 @@ while [ -s "$queue" ]; do
 		for directory in $(file_rpaths "$file"); do
 			case $directory in
 			/usr/lib/*|/System/*) ;;
-			/*) install_name_tool -delete_rpath "$directory" "$file" ;;
+			/*) "$install_name_tool" -delete_rpath "$directory" "$file" ;;
 			esac
 		done
 		rpath=$(rpath_for "$file")
-		has_rpath "$file" "$rpath" || install_name_tool -add_rpath "$rpath" "$file"
+		has_rpath "$file" "$rpath" || "$install_name_tool" -add_rpath "$rpath" "$file"
 	done < "$queue"
 	cp "$next" "$queue"
 done
 
-# Sign every Mach-O after its last modification, including copied dependencies.
+# Sign every Mach-O after its last modification, including copied dependencies;
+# $1 the file, the rest rcodesign's options. rcodesign's log shows only when it fails.
+sign() {
+	file=$1
+	shift
+	if [ -n "${MACOS_SIGN_P12:-}" ]; then
+		set -- --p12-file "$MACOS_SIGN_P12" --p12-password-file "$password" \
+			--code-signature-flags runtime --for-notarization "$@"
+	fi
+	log=$("$rcodesign" sign "$@" "$file" 2>&1) || { printf '%s\n' "$log" >&2; exit 1; }
+}
+if [ -n "${MACOS_SIGN_P12:-}" ]; then
+	(umask 077 && printf '%s' "${MACOS_SIGN_P12_PASSWORD:-}" > "$password")
+fi
 find "$out" -type f | while IFS= read -r file; do
 	is_macho "$file" || continue
-	if [ -z "${MACOS_SIGN_IDENTITY:-}" ]; then
-		codesign --force --sign - "$file"
-	elif file -b "$file" | grep -q executable; then
-		codesign --force --sign "$MACOS_SIGN_IDENTITY" --options runtime --timestamp \
-			--entitlements "$here/darwin/entitlements.plist" "$file"
+	if [ -n "${MACOS_SIGN_P12:-}" ] && file -b "$file" | grep -q executable; then
+		sign "$file" --entitlements-xml-file "$here/darwin/entitlements.plist"
 	else
-		codesign --force --sign "$MACOS_SIGN_IDENTITY" --options runtime --timestamp "$file"
+		sign "$file"
 	fi
 done
 du -sh "$out"

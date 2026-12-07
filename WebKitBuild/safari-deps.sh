@@ -16,8 +16,7 @@
 # and may set SAFARI_DEPS_CMAKE_ARGS (extra arguments for the CMake builds, such as a compiler
 # launcher).
 #
-# Used by linux/build-deps.sh. darwin/build-deps.sh predates this file and carries the same pins;
-# a change to one belongs in both until it sources this file too.
+# Used by linux/build-deps.sh and darwin/build-deps.sh.
 
 safari_deps_patches=$root/WebKitBuild/darwin/patches
 

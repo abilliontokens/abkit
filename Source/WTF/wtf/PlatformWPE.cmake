@@ -95,21 +95,19 @@ if (ANDROID)
     )
 elseif (APPLE)
     # The signal handlers of an Apple OS are Mach exception handlers, whatever
-    # the port (as in PlatformJSCOnly.cmake).
-    file(COPY mac/MachExceptions.defs DESTINATION ${WTF_DERIVED_SOURCES_DIR})
-    add_custom_command(
-        OUTPUT
-            ${WTF_DERIVED_SOURCES_DIR}/MachExceptionsServer.h
-            ${WTF_DERIVED_SOURCES_DIR}/mach_exc.h
-            ${WTF_DERIVED_SOURCES_DIR}/mach_excServer.c
-            ${WTF_DERIVED_SOURCES_DIR}/mach_excUser.c
-        MAIN_DEPENDENCY mac/MachExceptions.defs
-        WORKING_DIRECTORY ${WTF_DERIVED_SOURCES_DIR}
-        COMMAND ${Mig_EXECUTABLE} -header mach_exc.h -user mach_excUser.c
-            -sheader MachExceptionsServer.h -server mach_excServer.c
-            -DMACH_EXC_SERVER_TASKIDTOKEN_STATE -isysroot ${CMAKE_OSX_SYSROOT}
-            MachExceptions.defs
-        VERBATIM)
+    # the port (as in PlatformJSCOnly.cmake). Their MIG stubs come from
+    # WTF_MACH_EXCEPTIONS_STUBS, a directory of what Apple's mig makes of
+    # mac/MachExceptions.defs: mig runs on macOS only and WPE for an Apple OS
+    # is cross-compiled (WebKitBuild/darwin), so the stubs are generated ahead
+    # of the build (WebKitBuild/darwin/apple-tools.sh). They are the same for
+    # every architecture.
+    set(WTF_MACH_EXCEPTIONS_STUBS "" CACHE PATH "Directory of the MIG stubs of mac/MachExceptions.defs")
+    foreach (_stub IN ITEMS MachExceptionsServer.h mach_exc.h mach_excServer.c mach_excUser.c)
+        if (NOT EXISTS "${WTF_MACH_EXCEPTIONS_STUBS}/${_stub}")
+            message(FATAL_ERROR "WTF_MACH_EXCEPTIONS_STUBS has no ${_stub} ('${WTF_MACH_EXCEPTIONS_STUBS}'): WebKitBuild/configure-wpe-darwin.sh sets it to WebKitBuild/darwin/apple-tools")
+        endif ()
+        configure_file("${WTF_MACH_EXCEPTIONS_STUBS}/${_stub}" "${WTF_DERIVED_SOURCES_DIR}/${_stub}" COPYONLY)
+    endforeach ()
     list(APPEND WTF_SOURCES
         cocoa/MemoryFootprintCocoa.cpp
 

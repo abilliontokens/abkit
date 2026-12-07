@@ -12,22 +12,25 @@ name: Release
 # MACOS_CERTIFICATE_P12 secret (WebKitBuild/package-engine.sh: hardened
 # runtime, secure timestamp) and notarized with the App Store Connect key of
 # APPLE_API_KEY_P8 (WebKitBuild/darwin/notarize-engine.sh), the secrets Tern's
-# release uses; a tag's build fails without them, one by hand signs ad hoc.
+# release uses, both through rcodesign on Linux; a tag's build fails without
+# them, one by hand signs ad hoc.
 #
 # Runners: every build runs on Blacksmith, whose machines have their memory to
-# themselves: Ubuntu 24.04 with 16 vCPU (x64 for linux-x64 and linux-musl-x64,
-# built in containers, and both Windows targets, cross-compiled; arm64 for the
-# arm64 Linux targets) and macos-26 for both Macs (darwin-x64 under Rosetta, see
-# WebKitBuild/darwin/build-engine.sh). `version` and `publish` take a
-# `vmon-small` microVM on our cluster. vmon's nodes admit guests at twice their
-# memory, so a WebKit build using a `vmon-xlarge` guest's 32 GiB stalls until
-# its node ends it.
+# themselves: Ubuntu 24.04 with 16 vCPU, x64 for linux-x64 and linux-musl-x64
+# (built in containers) and for the four cross-compiled targets (both Windows
+# targets, both Macs: WebKitBuild/darwin/build-engine.sh), arm64 for the arm64
+# Linux targets. A cross-compiled engine is smoke-tested on its own system
+# afterwards (smoke-elsewhere): GitHub's Windows runners, and Blacksmith's
+# smallest macos-26 for both Macs (darwin-x64 under Rosetta). `version` and
+# `publish` take a `vmon-small` microVM on our cluster. vmon's nodes admit
+# guests at twice their memory, so a WebKit build using a `vmon-xlarge`
+# guest's 32 GiB stalls until its node ends it.
 #
-# Compiles go through ccache. A Linux or Windows build stops after
-# BUILD_MINUTES (WebKitBuild/ninja.sh), its cache is saved, and the next step
-# resumes it, so a cold build keeps what each slice compiled even when its
-# runner is lost: re-run it (`gh run rerun --failed`) and it resumes from the
-# last slice. The cache is also saved when a build fails or times out.
+# Compiles go through ccache. A build stops after BUILD_MINUTES
+# (WebKitBuild/ninja.sh), its cache is saved, and the next step resumes it, so
+# a cold build keeps what each slice compiled even when its runner is lost:
+# re-run it (`gh run rerun --failed`) and it resumes from the last slice. The
+# cache is also saved when a build fails or times out.
 on:
    push:
       tags: ["v*"]
@@ -80,8 +83,8 @@ jobs:
               TARGETS: ${{ inputs.targets }}
            run: |
               all='[
-                 {"target": "darwin-arm64", "os": "blacksmith-12vcpu-macos-26", "script": "darwin", "platform": "macos", "arch": "arm64"},
-                 {"target": "darwin-x64", "os": "blacksmith-12vcpu-macos-26", "script": "darwin", "platform": "macos", "arch": "x86_64"},
+                 {"target": "darwin-arm64", "os": "blacksmith-16vcpu-ubuntu-2404", "script": "darwin", "platform": "macos", "arch": "arm64", "test": "blacksmith-6vcpu-macos-26"},
+                 {"target": "darwin-x64", "os": "blacksmith-16vcpu-ubuntu-2404", "script": "darwin", "platform": "macos", "arch": "x86_64", "test": "blacksmith-6vcpu-macos-26"},
                  {"target": "linux-x64", "os": "blacksmith-16vcpu-ubuntu-2404", "script": "linux", "platform": "linux", "arch": "x86_64"},
                  {"target": "linux-arm64", "os": "blacksmith-16vcpu-ubuntu-2404-arm", "script": "linux", "platform": "linux", "arch": "arm64"},
                  {"target": "linux-musl-x64", "os": "blacksmith-16vcpu-ubuntu-2404", "script": "linux", "platform": "linux-musl", "arch": "x86_64"},
@@ -134,13 +137,12 @@ jobs:
               key: ccache-${{ matrix.target }}-${{ github.sha }}
               restore-keys: ccache-${{ matrix.target }}-
 
-         # The Developer ID package-engine.sh signs the macOS engine with, in a
-         # keychain of the job's own.
+         # The Developer ID package-engine.sh signs the macOS engine with, as
+         # a PKCS #12 file rcodesign reads; the build steps pass its password.
          - name: Signing identity
            if: matrix.script == 'darwin'
            env:
               MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-              MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
            run: |
               if [[ -z $MACOS_CERTIFICATE_P12 ]]; then
                  if [[ $GITHUB_REF == refs/tags/v* ]]; then
@@ -150,36 +152,17 @@ jobs:
                  echo "::notice::MACOS_CERTIFICATE_P12 is unset: the engine is signed ad hoc"
                  exit 0
               fi
-              keychain=$RUNNER_TEMP/signing.keychain-db
-              password=$(openssl rand -hex 24)
-              security create-keychain -p "$password" "$keychain"
-              security set-keychain-settings -lut 21600 "$keychain"
-              security unlock-keychain -p "$password" "$keychain"
+              umask 077
               printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode >"$RUNNER_TEMP/identity.p12"
-              security import "$RUNNER_TEMP/identity.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-              rm "$RUNNER_TEMP/identity.p12"
-              # Lets codesign use the key without a dialog.
-              security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
-              keychains=("$keychain")
-              while IFS= read -r line; do
-                 line=${line#*\"}
-                 keychains+=("${line%\"}")
-              done < <(security list-keychains -d user)
-              security list-keychains -d user -s "${keychains[@]}"
-              identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')
-              if [[ -z $identity ]]; then
-                 echo "::error::MACOS_CERTIFICATE_P12 holds no Developer ID Application identity"
-                 exit 1
-              fi
-              echo "MACOS_SIGN_IDENTITY=$identity" >>"$GITHUB_ENV"
+              echo "MACOS_SIGN_P12=$RUNNER_TEMP/identity.p12" >>"$GITHUB_ENV"
 
-         # Exit 3: BUILD_MINUTES ran out (`done=false`), and the next slice resumes. The Mac
-         # builds ignore BUILD_MINUTES and finish in this step.
+         # Exit 3: BUILD_MINUTES ran out (`done=false`), and the next slice resumes.
          - name: Build
            id: build1
            timeout-minutes: 330
            env:
               BUILD_MINUTES: 50
+              MACOS_SIGN_P12_PASSWORD: ${{ matrix.script == 'darwin' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
            run: |
               status=0
               WebKitBuild/"$SCRIPT"/build-engine.sh "$TARGET" "$PWD/dist/abkit" || status=$?
@@ -198,6 +181,7 @@ jobs:
            timeout-minutes: 80
            env:
               BUILD_MINUTES: 50
+              MACOS_SIGN_P12_PASSWORD: ${{ matrix.script == 'darwin' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
            run: |
               status=0
               WebKitBuild/"$SCRIPT"/build-engine.sh "$TARGET" "$PWD/dist/abkit" || status=$?
@@ -213,6 +197,8 @@ jobs:
          - name: Build (to the end)
            if: steps.build2.outputs.done == 'false'
            timeout-minutes: 150
+           env:
+              MACOS_SIGN_P12_PASSWORD: ${{ matrix.script == 'darwin' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
            run: WebKitBuild/"$SCRIPT"/build-engine.sh "$TARGET" "$PWD/dist/abkit"
 
          - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -232,10 +218,12 @@ jobs:
                  python3 WebKitBuild/smoke-engine.py dist/abkit
               fi
 
-         # After the smoke test, which ran the engine under the hardened runtime.
+         # With the rcodesign build-engine.sh fetched. The engine is smoke-tested on a Mac
+         # afterwards (smoke-elsewhere), under the hardened runtime it was signed with.
          - name: Notarize
-           if: matrix.script == 'darwin' && env.MACOS_SIGN_IDENTITY != ''
+           if: matrix.script == 'darwin' && env.MACOS_SIGN_P12 != ''
            env:
+              RCODESIGN: WebKitBuild/darwin/tools/rcodesign-0.29.0/rcodesign
               APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
               APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
               APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
@@ -259,11 +247,9 @@ jobs:
               path: dist/abkit-*
               if-no-files-found: error
 
-         - name: Remove the signing keychain
+         - name: Remove the signing keys
            if: always() && matrix.script == 'darwin'
-           run: |
-              security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
-              rm -f "$RUNNER_TEMP/notary.p8"
+           run: rm -f "$RUNNER_TEMP/identity.p12" "$RUNNER_TEMP/notary.p8"
 
    # The engines tested on another runner than the one that built them, once
    # the builds are done, also when another target's build failed.

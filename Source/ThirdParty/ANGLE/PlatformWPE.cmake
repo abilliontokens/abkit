@@ -24,67 +24,25 @@ if (is_apple)
     # The Metal backend draws its blits, clears and mipmaps with an internal shader library.
     # Compiled from source as each web process starts, it costs that process up to two seconds
     # whenever the system's Metal compiler cache misses (a new engine build, an evicted cache),
-    # and the page's first load waits behind it. It is compiled here instead and loaded as a
-    # binary (ANGLE_METAL_HAS_PREBUILT_INTERNAL_SHADERS, as in ANGLE's own build, BUILD.gn),
-    # with the Metal toolchain of a developer directory: ANGLE_METAL_DEVELOPER_DIR, else the
-    # first of DEVELOPER_DIR, xcode-select's and /Applications/Xcode.app that has one. Since
-    # Xcode 26 the toolchain is a component of its own: `xcodebuild -downloadComponent
-    # MetalToolchain`.
-    set(ANGLE_METAL_DEVELOPER_DIR "" CACHE PATH "Developer directory whose Metal toolchain compiles ANGLE's internal shaders")
-    execute_process(COMMAND xcode-select -p OUTPUT_VARIABLE _angle_selected_developer_dir OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    # Under Rosetta (an x86_64 engine built on Apple silicon) the toolchain answers only natively; the
-    # library it makes is the same for every Mac.
-    execute_process(COMMAND sysctl -n sysctl.proc_translated OUTPUT_VARIABLE _angle_translated OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    set(_angle_native "")
-    if (_angle_translated STREQUAL "1")
-        set(_angle_native /usr/bin/arch -arm64)
+    # and the page's first load waits behind it. It is loaded as a binary instead
+    # (ANGLE_METAL_HAS_PREBUILT_INTERNAL_SHADERS, as in ANGLE's own build, BUILD.gn):
+    # ANGLE_METAL_INTERNAL_SHADERS names the library Apple's Metal toolchain compiled from
+    # src/libANGLE/renderer/metal/shaders/mtl_internal_shaders_autogen.metal. The toolchain runs
+    # on macOS only and WPE for an Apple OS is cross-compiled (WebKitBuild/darwin), so the
+    # library is compiled ahead of the build (WebKitBuild/darwin/apple-tools.sh); one library
+    # serves every Mac.
+    set(ANGLE_METAL_INTERNAL_SHADERS "" CACHE FILEPATH "ANGLE's internal Metal shader library (.metallib), compiled from mtl_internal_shaders_autogen.metal")
+    if (NOT EXISTS "${ANGLE_METAL_INTERNAL_SHADERS}")
+        message(FATAL_ERROR "ANGLE_METAL_INTERNAL_SHADERS names no file ('${ANGLE_METAL_INTERNAL_SHADERS}'): WebKitBuild/configure-wpe-darwin.sh sets it to WebKitBuild/darwin/apple-tools/mtl_internal_shaders_autogen.metallib")
     endif ()
-    set(_angle_metal_developer_dir "")
-    set(_angle_metal_tried "")
-    foreach (_angle_candidate IN ITEMS "${ANGLE_METAL_DEVELOPER_DIR}" "$ENV{DEVELOPER_DIR}" "${_angle_selected_developer_dir}" "/Applications/Xcode.app/Contents/Developer")
-        if (NOT _angle_candidate)
-            continue ()
-        endif ()
-        if (NOT IS_DIRECTORY "${_angle_candidate}")
-            string(APPEND _angle_metal_tried "\n  ${_angle_candidate}: no such directory")
-            continue ()
-        endif ()
-        execute_process(COMMAND ${_angle_native} /usr/bin/env DEVELOPER_DIR=${_angle_candidate} xcrun -sdk macosx -f metal RESULT_VARIABLE _angle_metal_found OUTPUT_QUIET ERROR_VARIABLE _angle_metal_error ERROR_STRIP_TRAILING_WHITESPACE)
-        execute_process(COMMAND ${_angle_native} /usr/bin/env DEVELOPER_DIR=${_angle_candidate} xcrun -sdk macosx -f metallib RESULT_VARIABLE _angle_metallib_found OUTPUT_QUIET ERROR_VARIABLE _angle_metallib_error ERROR_STRIP_TRAILING_WHITESPACE)
-        if (_angle_metal_found EQUAL 0 AND _angle_metallib_found EQUAL 0)
-            set(_angle_metal_developer_dir "${_angle_candidate}")
-            break ()
-        endif ()
-        string(APPEND _angle_metal_tried "\n  ${_angle_candidate}: metal ${_angle_metal_found} ${_angle_metal_error}; metallib ${_angle_metallib_found} ${_angle_metallib_error}")
-    endforeach ()
-    if (NOT _angle_metal_developer_dir)
-        message(FATAL_ERROR "ANGLE's internal Metal shaders need the Metal toolchain (metal, metallib): install Xcode and run `xcodebuild -downloadComponent MetalToolchain`, or set ANGLE_METAL_DEVELOPER_DIR to a developer directory that has it. Tried:${_angle_metal_tried}")
-    endif ()
-    message(STATUS "ANGLE's internal Metal shaders: Metal toolchain of ${_angle_metal_developer_dir}")
-
     set(_angle_metal_dir "${CMAKE_CURRENT_BINARY_DIR}/metal")
-    set(_angle_metal_source "${CMAKE_CURRENT_SOURCE_DIR}/src/libANGLE/renderer/metal/shaders/mtl_internal_shaders_autogen.metal")
-    set(_angle_metal_air "${_angle_metal_dir}/mtl_internal_shaders_autogen.air")
-    set(_angle_metal_lib "${_angle_metal_dir}/mtl_internal_shaders_autogen.metallib")
     set(_angle_metal_header "${_angle_metal_dir}/mtl_internal_shaders_metallib.h")
-    set(_angle_xcrun ${_angle_native} /usr/bin/env DEVELOPER_DIR=${_angle_metal_developer_dir} xcrun -sdk macosx)
-    add_custom_command(
-        OUTPUT ${_angle_metal_air}
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${_angle_metal_dir}
-        COMMAND ${_angle_xcrun} metal -c ${_angle_metal_source} -o ${_angle_metal_air} --std=macos-metal2.1 -mmacosx-version-min=10.14
-        DEPENDS ${_angle_metal_source}
-        COMMENT "Compiling ANGLE's internal Metal shaders"
-        VERBATIM)
-    add_custom_command(
-        OUTPUT ${_angle_metal_lib}
-        COMMAND ${_angle_xcrun} metallib ${_angle_metal_air} -o ${_angle_metal_lib}
-        DEPENDS ${_angle_metal_air}
-        VERBATIM)
     add_custom_command(
         OUTPUT ${_angle_metal_header}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${_angle_metal_dir}
         COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/libANGLE/renderer/metal/shaders/embed_in_header.py
-            --source ${_angle_metal_lib} --variable-name gDefaultMetallib --header ${_angle_metal_header}
-        DEPENDS ${_angle_metal_lib} ${CMAKE_CURRENT_SOURCE_DIR}/src/libANGLE/renderer/metal/shaders/embed_in_header.py
+            --source ${ANGLE_METAL_INTERNAL_SHADERS} --variable-name gDefaultMetallib --header ${_angle_metal_header}
+        DEPENDS ${ANGLE_METAL_INTERNAL_SHADERS} ${CMAKE_CURRENT_SOURCE_DIR}/src/libANGLE/renderer/metal/shaders/embed_in_header.py
         VERBATIM)
     list(APPEND ANGLE_SOURCES ${_angle_metal_header})
     list(APPEND ANGLE_PRIVATE_INCLUDE_DIRECTORIES ${_angle_metal_dir})

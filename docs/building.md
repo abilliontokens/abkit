@@ -25,52 +25,65 @@ and restores its previous **plain text only** (not images or other formats). All
 
 The x64 targets compile for Nehalem (SSE4.2 and POPCNT, no AVX), the baseline Bun builds for; code using later
 extensions (AVX2, AVX-512) is chosen at run time from what the CPU reports. Each configure script passes
-`-march=nehalem` (Windows: `win/toolchain.cmake`), so a Windows build directory configured before that keeps its
-old flags until it is configured afresh.
+`-march=nehalem` (macOS and Windows: their `toolchain.cmake`), so a Windows build directory configured before that
+keeps its old flags until it is configured afresh.
 
-CI (`.github/workflows/release.yml`) runs the eight builds on GitHub's hosted runners, smoke-tests each on its own
-system, and on a `v<version>` tag publishes the archives to build.stencil.so.
+CI (`.github/workflows/release.yml`) runs the eight builds on Linux runners (the macOS and Windows engines
+cross-compiled), smoke-tests each on its own system, and on a `v<version>` tag publishes the archives to
+build.stencil.so.
 
 ## macOS
 
-`WebKitBuild/darwin/build-engine.sh darwin-arm64|darwin-x64 OUT_DIR`, on a Mac with Xcode and Homebrew. Xcode's
-Metal toolchain compiles ANGLE's internal Metal shaders at build time (`Source/ThirdParty/ANGLE/PlatformWPE.cmake`;
-compiled from source in each web process instead, they cost it up to two seconds before its first page loads):
-build-engine.sh downloads it when it is missing (`xcodebuild -downloadComponent MetalToolchain`), and a configure
-without it fails; `-DANGLE_METAL_DEVELOPER_DIR=DIR` names the developer directory to take it from. Homebrew no
-longer builds for Intel Macs, so on Apple silicon darwin-x64 takes the Brewfile's
-last x86_64 bottles from ghcr.io, poured into `/usr/local` (`WebKitBuild/darwin/x86-homebrew.py`, with `sudo`), and
-runs the steps below under Rosetta, with Apple silicon's clang compiling for x86_64. Its steps can be run alone:
+`WebKitBuild/darwin/build-engine.sh darwin-arm64|darwin-x64 OUT_DIR` cross-compiles from Linux (CI: ubuntu-24.04
+for both targets) or macOS with clang and LLVM's ld64.lld against the macOS 26.1 SDK; on Ubuntu it installs what
+is missing itself (apt, LLVM from apt.llvm.org), elsewhere the header of the script lists what it needs (macOS:
+Homebrew's llvm, lld, cmake, ninja, pkgconf, gperf, yasm and glib). Its steps:
 
-1. `brew bundle --file=WebKitBuild/darwin/Brewfile`: the libraries and tools.
+1. It fetches the SDK (github.com/joseluisq/macosx-sdks) and rcodesign; builds clang's builtins for macOS
+   (`libclang_rt.osx.a`, from LLVM's compiler-rt) into clang's resource directory when clang has none, as
+   apt.llvm.org's has none; and pours Homebrew's bottles of
+   `WebKitBuild/darwin/formulas` with their runtime dependencies into `WebKitBuild/darwin/work/TARGET/sysroot`
+   (`WebKitBuild/darwin/bottles.py`, with LLVM's `llvm-otool` and `llvm-install-name-tool`): darwin-arm64 takes
+   the bottles for macOS 26, darwin-x64 Homebrew's last Intel ones (macOS 14's), as Homebrew no longer builds any.
 2. `WebKitBuild/darwin/build-deps.sh`: libsoup with Safari's HTTP/2 preface, ALPN list and request header order
    (`patches/libsoup-safari.patch`), and glib-networking's TLS backend on BoringSSL with Safari's ClientHello
-   (`Source/GIOBoringSSL`, `patches/`), into `WebKitBuild/darwin/prefix`. Sources are pinned by version and
-   checksum.
-3. `WebKitBuild/configure-wpe-darwin.sh [cmake args]` configures `WebKitBuild/wpe-darwin`.
-4. `ninja -C WebKitBuild/wpe-darwin`.
-5. `WebKitBuild/package-engine.sh WebKitBuild/wpe-darwin OUT_DIR`: the library, helpers, host, viewer and
-   extension, libsoup and the TLS backend, the inspector's frontend, and every Homebrew library they load, rewired
-   to `@rpath` inside the package; GStreamer's plugins and scanner, and fontconfig's configuration, which the
-   engine finds through `useBundledRuntimePathsIfPresent()` (`Source/WebCore/platform/graphics/BundledRuntime.cpp`).
-   Plugins for desktop toolkits, X11, GL and Python are left out.
+   (`Source/GIOBoringSSL`, `patches/`), into `WebKitBuild/darwin/work/TARGET/deps` (shared steps in
+   `WebKitBuild/safari-deps.sh`). Sources are pinned by version and checksum.
+3. `WebKitBuild/configure-wpe-darwin.sh arm64|x86_64` configures `WebKitBuild/wpe-darwin-ARCH` with
+   `WebKitBuild/darwin/toolchain.cmake`.
+4. `ninja -C WebKitBuild/wpe-darwin-ARCH`.
+5. `WebKitBuild/package-engine.sh BUILD_DIR OUT_DIR`: the library, helpers, host, viewer and extension, libsoup
+   and the TLS backend, the inspector's frontend, and every Homebrew library they load, rewired to `@rpath` inside
+   the package; GStreamer's plugins and scanner, and fontconfig's configuration, which the engine finds through
+   `useBundledRuntimePathsIfPresent()` (`Source/WebCore/platform/graphics/BundledRuntime.cpp`). Plugins for
+   desktop toolkits, X11, GL and Python are left out.
 
-`package-engine.sh` signs every executable and library ad hoc, or with the Developer ID Application identity
-`MACOS_SIGN_IDENTITY` names (anything `codesign --sign` takes): then with the hardened runtime and a secure
-timestamp, the executables with `WebKitBuild/darwin/entitlements.plist` (JIT, microphone, camera). `APPLE_API_KEY_ID=…
-APPLE_API_ISSUER_ID=… WebKitBuild/darwin/notarize-engine.sh OUT_DIR KEY_P8` notarizes such a package with an App
-Store Connect API key. Releases do both, with the Developer ID and key Tern's releases use (the workflow's
-`MACOS_CERTIFICATE_P12` and `APPLE_API_KEY_*` secrets).
+Steps 2 to 5 read the environment build-engine.sh sets; their headers list it.
+
+Nothing the build runs is Apple's. What it needs from Apple tools that run on macOS only is compiled ahead and
+committed in `WebKitBuild/darwin/apple-tools`: ANGLE's internal Metal shaders (Xcode's Metal toolchain; the engine
+loads them as a binary, `Source/ThirdParty/ANGLE/PlatformWPE.cmake`, since compiled from source in each web process
+they cost it up to two seconds before its first page loads) and the MIG stubs of WTF's Mach exception handler.
+build-engine.sh refuses to build when a source they come from changed since (an ANGLE or WTF update):
+`WebKitBuild/darwin/apple-tools.sh` regenerates them on a Mac with Xcode and its Metal toolchain (`xcodebuild
+-downloadComponent MetalToolchain`).
+
+`package-engine.sh` signs every executable and library with rcodesign, ad hoc, or with the Developer ID in the
+PKCS #12 file `MACOS_SIGN_P12` names (`MACOS_SIGN_P12_PASSWORD` its password): then with the hardened runtime and
+a secure timestamp, the executables with `WebKitBuild/darwin/entitlements.plist` (JIT, microphone, camera).
+`APPLE_API_KEY_ID=… APPLE_API_ISSUER_ID=… WebKitBuild/darwin/notarize-engine.sh OUT_DIR KEY_P8` notarizes such a
+package with an App Store Connect API key, through rcodesign too. Releases do both, with the Developer ID and key
+Tern's releases use (the workflow's `MACOS_CERTIFICATE_P12` and `APPLE_API_KEY_*` secrets).
 
 The engine has what Safari has: media through GStreamer (played silently), Web Audio, MediaStream, WebRTC (the
 bundled libwebrtc), MSE, WebCodecs, Encrypted Media (ClearKey), WebGL and WebGPU, WebAuthn, gamepads, pointer
 lock, PDF.js, speech, device orientation and gesture events, `<model>`, an HTTP cache partitioned by top-level site,
 color-managed images (lcms2), `hyphens: auto` (through CoreFoundation), and `PaymentRequest` with no payment method
-behind it, as in Safari without Apple Pay; `configure-wpe-darwin.sh` says why each is on or off. It bundles
-Homebrew's libraries, so it runs on the macOS version it was built on and later. It draws with Metal (through
+behind it, as in Safari without Apple Pay; `configure-wpe-darwin.sh` says why each is on or off. It runs on
+macOS 26 and later (its deployment target, which the bottles it bundles are built for). It draws with Metal (through
 ANGLE), so it needs a Metal device: every Mac that runs a current macOS has one, but a virtual machine without a GPU
-(GitHub's Intel macOS runners) does not, and there pages fail to load. CI builds and tests both targets on
-Apple-silicon Macs.
+(GitHub's Intel macOS runners) does not, and there pages fail to load. CI smoke-tests both targets on an
+Apple-silicon Mac, darwin-x64 under Rosetta.
 
 ## Linux
 
