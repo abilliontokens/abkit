@@ -531,10 +531,24 @@ private:
     bool isPlayerShuttingDown() const { return m_isPlayerShuttingDown.load(); }
     MediaTime maxTimeLoaded() const;
     bool setVideoSourceOrientation(ImageOrientation);
-    MediaTime platformDuration() const;
+    enum class PipelineQueryKind : uint8_t { Duration, Buffering, BufferingPercentage };
+    struct PipelineQueryResult {
+        GRefPtr<GstQuery> query;
+        bool isFresh;
+    };
+    struct PipelineQuery;
+    PipelineQueryResult queryWithoutBlockingMainThread(PipelineQueryKind) const;
+    void didFinishPipelineQuery(PipelineQueryKind, PipelineQuery&, GRefPtr<GstQuery>&&);
+    mutable RefPtr<PipelineQuery> m_durationQuery;
+    mutable RefPtr<PipelineQuery> m_bufferingQuery;
+
+    MediaTime durationFromQuery(GstQuery*) const;
+    MediaTime unknownDuration() const;
+    void updateDurationFromQuery(GstQuery*);
     bool isMuted() const;
     void commitLoad();
     void fillTimerFired();
+    void updateFillStatus(GstQuery*, ASCIILiteral elementName);
     void setPlaybackFlags(bool isMediaStream);
     void recalculateDurationIfNeeded() const; // It's called from other const methods.
 
@@ -596,8 +610,6 @@ private:
     void configureUriDecodebin2(GstElement*);
 
     void configureElementPlatformQuirks(GstElement*);
-
-    std::optional<int> queryBufferingPercentage();
 
     void setPlaybinURL(const URL& urlString);
 

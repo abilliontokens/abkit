@@ -101,6 +101,8 @@
 #include <wtf/Scope.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/StringPrintStream.h>
+#include <wtf/Threading.h>
+#include <wtf/ThreadSafeRefCounted.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/URL.h>
 #include <wtf/UUID.h>
@@ -167,6 +169,26 @@ MediaLogObserver& mediaLogObserverSingleton()
     return sharedInstance;
 }
 #endif // GST_DISABLE_GST_DEBUG
+
+struct MediaPlayerPrivateGStreamer::PipelineQuery : ThreadSafeRefCounted<PipelineQuery> {
+    enum class State : uint8_t { Idle, Running, TimedOut, Discarding, Succeeded, Failed };
+
+    void invalidate()
+    {
+        Locker locker { lock };
+        lastAnswer = nullptr;
+        updateFillWhenReady = false;
+        // A URI change can reuse the pipeline. Discard its old answer without starting
+        // a second query while the worker is still using the pipeline.
+        state = state == State::Running || state == State::TimedOut || state == State::Discarding ? State::Discarding : State::Idle;
+    }
+
+    Lock lock;
+    Condition condition;
+    State state WTF_GUARDED_BY_LOCK(lock) { State::Idle };
+    GRefPtr<GstQuery> lastAnswer WTF_GUARDED_BY_LOCK(lock);
+    bool updateFillWhenReady WTF_GUARDED_BY_LOCK(lock) { false };
+};
 
 MediaPlayerPrivateGStreamer::MediaPlayerPrivateGStreamer(MediaPlayer& player)
     : m_notifier(MainThreadNotifier<MainThreadNotification>::create())
@@ -285,6 +307,8 @@ void MediaPlayerPrivateGStreamer::tearDown(bool clearMediaPlayer)
         m_audioSink = nullptr;
         m_textSink = nullptr;
         m_pipeline = nullptr;
+        m_durationQuery = nullptr;
+        m_bufferingQuery = nullptr;
     }
 
     if (!clearMediaPlayer)
@@ -408,7 +432,6 @@ void MediaPlayerPrivateGStreamer::load(const String& urlString)
     m_areVolumeAndMuteInitialized = false;
     m_isEndReached = false;
     m_isCachedPositionValid = false;
-    m_cachedDuration = MediaTime::invalidTime();
     m_isSeeking = false;
     m_isSeekPending = false;
     m_seekTarget = { };
@@ -451,6 +474,10 @@ void MediaPlayerPrivateGStreamer::cancelLoad()
         return;
 
     GST_DEBUG_OBJECT(pipeline(), "Setting pipeline to READY state");
+    if (m_durationQuery)
+        m_durationQuery->invalidate();
+    if (m_bufferingQuery)
+        m_bufferingQuery->invalidate();
     if (m_pipeline)
         changePipelineState(GST_STATE_READY);
 }
@@ -844,13 +871,18 @@ MediaTime MediaPlayerPrivateGStreamer::duration() const
     if (m_cachedDuration.isValid())
         return m_cachedDuration;
 
-    MediaTime duration = platformDuration();
-    if (duration.isInvalid())
-        return m_isLiveStream.value_or(true) ? MediaTime::positiveInfiniteTime() : MediaTime::zeroTime();
+    if (m_pipeline && !m_didErrorOccur) {
+        auto [query, isFresh] = queryWithoutBlockingMainThread(PipelineQueryKind::Duration);
+        if (isFresh)
+            m_cachedDuration = durationFromQuery(query.get());
+    }
 
-    m_cachedDuration = duration;
+    return m_cachedDuration.isValid() ? m_cachedDuration : unknownDuration();
+}
 
-    return m_cachedDuration;
+MediaTime MediaPlayerPrivateGStreamer::unknownDuration() const
+{
+    return m_isLiveStream.value_or(true) ? MediaTime::positiveInfiniteTime() : MediaTime::zeroTime();
 }
 
 MediaTime MediaPlayerPrivateGStreamer::currentTime() const
@@ -965,6 +997,103 @@ void MediaPlayerPrivateGStreamer::setPreload(MediaPlayer::Preload preload)
     }
 }
 
+// Duration and buffering queries travel upstream to the demuxer. The legacy hlsdemux holds its manifest
+// lock while it downloads a playlist (a live refresh, or a variant on a bitrate switch) through
+// webkitwebsrc, whose requests run on the main thread, and playbin holds its own lock while it links the
+// pads the demuxer exposes. Asked on the main thread, such a query waits on those locks while their
+// holders wait for the main thread. Give each kind of query one worker and wait only briefly for
+// a new answer. While that worker is blocked, reuse the last answer without waiting again.
+MediaPlayerPrivateGStreamer::PipelineQueryResult MediaPlayerPrivateGStreamer::queryWithoutBlockingMainThread(PipelineQueryKind kind) const
+{
+    ASSERT(isMainThread());
+    auto& slot = kind == PipelineQueryKind::Duration ? m_durationQuery : m_bufferingQuery;
+    if (!slot)
+        slot = adoptRef(*new PipelineQuery);
+
+    using State = PipelineQuery::State;
+    Locker locker { slot->lock };
+    if (slot->state == State::Discarding)
+        return { nullptr, false };
+    if (slot->state == State::TimedOut) {
+        slot->updateFillWhenReady |= kind == PipelineQueryKind::BufferingPercentage;
+        return { slot->lastAnswer, false };
+    }
+
+    if (slot->state == State::Idle) {
+        GRefPtr query = adoptGRef(kind == PipelineQueryKind::Duration ? gst_query_new_duration(GST_FORMAT_TIME) : gst_query_new_buffering(GST_FORMAT_PERCENT));
+        slot->state = State::Running;
+        // The worker owns the pipeline and the writable query. Only the main thread accesses the player.
+        Thread::create("GStreamer pipeline query"_s, [weakThis = ThreadSafeWeakPtr { *this }, kind, slot = Ref { *slot }, pipeline = m_pipeline, query = WTF::move(query)]() mutable {
+            bool succeeded = gst_element_query(pipeline.get(), query.get());
+            {
+                Locker locker { slot->lock };
+                if (slot->state == State::Discarding) {
+                    slot->state = State::Idle;
+                    return;
+                }
+                if (slot->state == State::Running) {
+                    slot->state = succeeded ? State::Succeeded : State::Failed;
+                    if (succeeded)
+                        slot->lastAnswer = WTF::move(query);
+                    slot->condition.notifyOne();
+                    return;
+                }
+                ASSERT(slot->state == State::TimedOut);
+            }
+
+            // The caller already returned. Leave the old answer in place until the main thread can
+            // publish the new one and notify the client.
+            RunLoop::mainSingleton().dispatch([weakThis = WTF::move(weakThis), kind, slot = WTF::move(slot), answer = succeeded ? WTF::move(query) : nullptr]() mutable {
+                if (RefPtr player = weakThis.get())
+                    player->didFinishPipelineQuery(kind, slot.get(), WTF::move(answer));
+            });
+        })->detach();
+
+        if (!slot->condition.waitFor(slot->lock, 200_ms, [&] {
+            assertIsHeld(slot->lock);
+            return slot->state != State::Running;
+        })) {
+            slot->state = State::TimedOut;
+            slot->updateFillWhenReady = kind == PipelineQueryKind::BufferingPercentage;
+            return { slot->lastAnswer, false };
+        }
+    }
+
+    bool succeeded = std::exchange(slot->state, State::Idle) == State::Succeeded;
+    return { succeeded ? slot->lastAnswer : nullptr, true };
+}
+
+void MediaPlayerPrivateGStreamer::didFinishPipelineQuery(PipelineQueryKind kind, PipelineQuery& slot, GRefPtr<GstQuery>&& query)
+{
+    auto& currentSlot = kind == PipelineQueryKind::Duration ? m_durationQuery : m_bufferingQuery;
+    if (currentSlot.get() != &slot)
+        return;
+
+    using State = PipelineQuery::State;
+    bool shouldUpdateFill = false;
+    {
+        Locker locker { slot.lock };
+        // A new pipeline has a different slot; a new URI on the same pipeline invalidates this one.
+        if (std::exchange(slot.state, State::Idle) == State::Discarding || m_didErrorOccur)
+            return;
+
+        if (kind != PipelineQueryKind::Duration) {
+            shouldUpdateFill = std::exchange(slot.updateFillWhenReady, false) && m_fillTimer.isActive();
+            if (query)
+                slot.lastAnswer = query;
+            // Keep the completion available for the next buffering caller unless the fill timer
+            // is consuming it now.
+            if (!shouldUpdateFill)
+                slot.state = query ? State::Succeeded : State::Failed;
+        }
+    }
+
+    if (kind == PipelineQueryKind::Duration)
+        updateDurationFromQuery(query.get());
+    else if (shouldUpdateFill)
+        updateFillStatus(query.get(), "pipeline"_s);
+}
+
 const PlatformTimeRanges& MediaPlayerPrivateGStreamer::buffered() const
 {
     if (m_didErrorOccur || m_isLiveStream.value_or(false) || !m_pipeline)
@@ -974,11 +1103,11 @@ const PlatformTimeRanges& MediaPlayerPrivateGStreamer::buffered() const
     if (!mediaDuration || mediaDuration.isPositiveInfinite())
         return PlatformTimeRanges::emptyRanges();
 
-    GRefPtr<GstQuery> query = adoptGRef(gst_query_new_buffering(GST_FORMAT_PERCENT));
+    auto query = queryWithoutBlockingMainThread(PipelineQueryKind::Buffering).query;
 
     // Once playback has ended the pipeline is taken down and has no ranges to report, while what it
     // had loaded stays loaded.
-    if (!gst_element_query(m_pipeline.get(), query.get())) {
+    if (!query) {
         if (!m_isEndReached)
             return PlatformTimeRanges::emptyRanges();
         // Nobody may have asked before the end: playback got there, so the media was loaded up to it.
@@ -1155,13 +1284,26 @@ AudioSourceProvider* MediaPlayerPrivateGStreamer::audioSourceProvider()
 
 void MediaPlayerPrivateGStreamer::durationChanged()
 {
-    MediaTime previousDuration = duration();
-    m_cachedDuration = MediaTime::invalidTime();
+    if (!m_pipeline || m_didErrorOccur || isMediaStreamPlayer())
+        return;
 
-    // Avoid emitting durationChanged in the case where the previous
-    // duration was 0 because that case is already handled by the
-    // HTMLMediaElement.
-    if (previousDuration && duration() != previousDuration) {
+    auto [query, isFresh] = queryWithoutBlockingMainThread(PipelineQueryKind::Duration);
+    if (isFresh)
+        updateDurationFromQuery(query.get());
+}
+
+void MediaPlayerPrivateGStreamer::updateDurationFromQuery(GstQuery* query)
+{
+    MediaTime duration = durationFromQuery(query);
+    if (duration.isInvalid())
+        return;
+
+    MediaTime previousDuration = std::exchange(m_cachedDuration, duration);
+    // HTMLMediaElement reports the initial duration when it gets metadata. If the query finishes
+    // after that, a change from the fallback duration also needs to reach the element.
+    if (m_readyState < MediaPlayer::ReadyState::HaveMetadata && (!previousDuration.isValid() || !previousDuration))
+        return;
+    if (duration != (previousDuration.isValid() ? previousDuration : unknownDuration())) {
         if (RefPtr player = m_player.get())
             player->durationChanged();
     }
@@ -1273,6 +1415,13 @@ void MediaPlayerPrivateGStreamer::setPlaybinURL(const URL& url)
     String cleanURLString(url.string());
     if (url.protocolIsFile())
         cleanURLString = cleanURLString.left(url.pathEnd());
+
+    if (m_durationQuery)
+        m_durationQuery->invalidate();
+    if (m_bufferingQuery)
+        m_bufferingQuery->invalidate();
+    m_cachedDuration = MediaTime::invalidTime();
+    m_buffered.clear();
 
     m_url = URL { cleanURLString };
     GST_INFO_OBJECT(pipeline(), "Load %s", m_url.string().utf8());
@@ -1498,26 +1647,14 @@ void MediaPlayerPrivateGStreamer::handleTextSample(GRefPtr<GstSample>&& sample, 
     GST_WARNING_OBJECT(m_pipeline.get(), "Got sample with unknown stream ID %" PRIu64 ".", streamId);
 }
 
-MediaTime MediaPlayerPrivateGStreamer::platformDuration() const
+MediaTime MediaPlayerPrivateGStreamer::durationFromQuery(GstQuery* query) const
 {
-    if (!m_pipeline)
-        return MediaTime::invalidTime();
+    int64_t duration = GST_CLOCK_TIME_NONE;
+    if (query)
+        gst_query_parse_duration(query, nullptr, &duration);
 
-    if (isMediaStreamPlayer())
-        return MediaTime::positiveInfiniteTime();
-
-    GST_TRACE_OBJECT(pipeline(), "errorOccured: %s, pipeline state: %s", boolForPrinting(m_didErrorOccur), gst_state_get_name(GST_STATE(m_pipeline.get())));
-    if (m_didErrorOccur)
-        return MediaTime::invalidTime();
-
-    int64_t duration = 0;
-
-    if (!gst_element_query_duration(m_pipeline.get(), GST_FORMAT_TIME, &duration) || !GST_CLOCK_TIME_IS_VALID(duration)) {
+    if (!GST_CLOCK_TIME_IS_VALID(duration)) {
         GST_DEBUG_OBJECT(pipeline(), "Time duration query failed for %s", m_url.string().utf8());
-        // https://www.w3.org/TR/2011/WD-html5-20110113/video.html#getting-media-metadata
-        // In order to be strict with the spec, consider that not "enough of the media data has been fetched to determine
-        // the duration of the media resource" and therefore return invalidTime only when we know for sure that the
-        // stream isn't live (treating empty value as unsure).
         return MediaTime::invalidTime();
     }
 
@@ -1550,59 +1687,6 @@ void MediaPlayerPrivateGStreamer::commitLoad()
     updateStates();
 }
 
-std::optional<int> MediaPlayerPrivateGStreamer::queryBufferingPercentage()
-{
-    GRefPtr<GstQuery> query = adoptGRef(gst_query_new_buffering(GST_FORMAT_PERCENT));
-
-    bool isQueryOk = false;
-    ASCIILiteral elementName = nullptr;
-
-    auto& quirksManager = GStreamerQuirksManager::singleton();
-    if (!isQueryOk && quirksManager.isEnabled()) {
-        elementName = quirksManager.queryBufferingPercentage(this, query);
-        isQueryOk = elementName;
-    }
-
-    if (!isQueryOk) {
-        isQueryOk = m_audioSink && gst_element_query(m_audioSink.get(), query.get());
-        if (isQueryOk)
-            elementName = "audiosink"_s;
-    }
-    if (!isQueryOk) {
-        isQueryOk = m_videoSink && gst_element_query(m_videoSink.get(), query.get());
-        if (isQueryOk)
-            elementName = "videosink"_s;
-    }
-    if (!isQueryOk) {
-        isQueryOk = gst_element_query(m_pipeline.get(), query.get());
-        if (isQueryOk)
-            elementName = "pipeline"_s;
-    }
-    if (!isQueryOk)
-        return std::nullopt;
-
-    int percentage = 0;
-    GstBufferingMode mode;
-    gst_query_parse_buffering_percent(query.get(), nullptr, &percentage);
-    gst_query_parse_buffering_stats(query.get(), &mode, nullptr, nullptr, nullptr);
-
-    if (elementName.isNull())
-        elementName = "<undefined>"_s;
-    GST_TRACE_OBJECT(pipeline(), "[Buffering] %s reports %d buffering", elementName.characters(), percentage);
-
-    // Normally, the fillTimer only works with buffering download (GstDownloadBuffer present), but for some
-    // protocols, such as mediastream or file, that element isn't present and que query works in buffering
-    // stream mode. When buffering has reached 100%, we stop the fillTimer because it won't ever go down.
-    if (mode != GST_BUFFERING_DOWNLOAD && percentage >= 100.0) {
-        m_fillTimer.stop();
-        GST_DEBUG_OBJECT(pipeline(), "[Buffering] fillTimer not in GST_BUFFERING_DOWNLOAD mode and buffer level 100%%, disabling fillTimer.");
-        return percentage;
-    }
-
-    return percentage;
-}
-
-// This method is only called when doing on-disk buffering. No need to apply any of the extra corrections done for Broadcom when stream buffering.
 void MediaPlayerPrivateGStreamer::fillTimerFired()
 {
     if (m_didErrorOccur) {
@@ -1611,11 +1695,46 @@ void MediaPlayerPrivateGStreamer::fillTimerFired()
         return;
     }
 
-    double fillStatus = 100.0;
-    std::optional<int> percentage = queryBufferingPercentage();
+    GRefPtr<GstQuery> query = adoptGRef(gst_query_new_buffering(GST_FORMAT_PERCENT));
+    auto& quirksManager = GStreamerQuirksManager::singleton();
+    if (quirksManager.isEnabled()) {
+        if (auto elementName = quirksManager.queryBufferingPercentage(this, query)) {
+            updateFillStatus(query.get(), elementName);
+            return;
+        }
+    }
 
-    if (percentage.has_value()) {
-        fillStatus = percentage.value();
+    if (m_audioSink && gst_element_query(m_audioSink.get(), query.get())) {
+        updateFillStatus(query.get(), "audiosink"_s);
+        return;
+    }
+    if (m_videoSink && gst_element_query(m_videoSink.get(), query.get())) {
+        updateFillStatus(query.get(), "videosink"_s);
+        return;
+    }
+
+    auto [answer, isFresh] = queryWithoutBlockingMainThread(PipelineQueryKind::BufferingPercentage);
+    if (isFresh)
+        updateFillStatus(answer.get(), "pipeline"_s);
+}
+
+// This method is only called when doing on-disk buffering. No need to apply any of the extra corrections done for Broadcom when stream buffering.
+void MediaPlayerPrivateGStreamer::updateFillStatus(GstQuery* query, ASCIILiteral elementName)
+{
+    double fillStatus = 100.0;
+    if (query) {
+        int percentage = 0;
+        GstBufferingMode mode;
+        gst_query_parse_buffering_percent(query, nullptr, &percentage);
+        gst_query_parse_buffering_stats(query, &mode, nullptr, nullptr, nullptr);
+        GST_TRACE_OBJECT(pipeline(), "[Buffering] %s reports %d buffering", elementName.characters(), percentage);
+
+        // A non-download source that reached 100% will not drop below it again.
+        if (mode != GST_BUFFERING_DOWNLOAD && percentage >= 100) {
+            m_fillTimer.stop();
+            GST_DEBUG_OBJECT(pipeline(), "[Buffering] fillTimer not in GST_BUFFERING_DOWNLOAD mode and buffer level 100%%, disabling fillTimer.");
+        }
+        fillStatus = percentage;
     } else if (m_httpResponseTotalSize) {
         GST_DEBUG_OBJECT(pipeline(), "[Buffering] Query failed, falling back to network read position estimation");
         fillStatus = 100.0 * (static_cast<double>(m_networkReadPosition) / static_cast<double>(m_httpResponseTotalSize));
@@ -3447,6 +3566,8 @@ void MediaPlayerPrivateGStreamer::recalculateDurationIfNeeded() const
         if (now == currentDuration)
             return;
         GST_DEBUG_OBJECT(pipeline(), "HTMLMediaElement duration previously infinite or unknown (e.g. live stream or unknown duration), setting it to current position.");
+        if (m_durationQuery)
+            m_durationQuery->invalidate();
         m_cachedDuration = now;
         if (RefPtr player = m_player.get())
             player->durationChanged();
