@@ -356,6 +356,10 @@ void NetworkProcessProxy::getNetworkProcessConnection(WebProcessProxy& webProces
     Vector<WebPageProxyIdentifier> pagesWithRelaxedThirdPartyCookieBlocking;
     for (Ref page : webProcessProxy.pages()) {
         allowedWebPageProxyIdentifiers.append(page->identifier());
+#if USE(SOUP)
+        if (page->allowsInvalidTLSCertificates())
+            sendWithAsyncReply(Messages::NetworkProcess::SetAllowInvalidTLSCertificatesForPage(webProcessProxy.sessionID(), page->identifier(), true), [](bool) { });
+#endif
         if (page->configuration().shouldRelaxThirdPartyCookieBlocking() == ShouldRelaxThirdPartyCookieBlocking::Yes)
             pagesWithRelaxedThirdPartyCookieBlocking.append(page->identifier());
     }

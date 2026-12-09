@@ -487,6 +487,9 @@ void WebLoaderStrategy::scheduleLoadFromNetworkProcess(ResourceLoader& resourceL
     loadParameters.needsCertificateInfo = resourceLoader.shouldIncludeCertificateInfo();
     loadParameters.maximumBufferingTime = maximumBufferingTime;
     loadParameters.options = resourceLoader.options();
+#if USE(SOUP)
+    loadParameters.allowInvalidTLSCertificates = resourceLoader.options().allowInvalidTLSCertificates;
+#endif
     loadParameters.preflightPolicy = resourceLoader.options().preflightPolicy;
     bool isMainFrameNavigation = resourceLoader.frame() && resourceLoader.frame()->isMainFrame() && resourceLoader.options().mode == FetchOptions::Mode::Navigate;
     addParametersShared(frame.get(), loadParameters, isMainFrameNavigation);
@@ -902,6 +905,10 @@ void WebLoaderStrategy::loadResourceSynchronously(FrameLoader& frameLoader, WebC
     loadParameters.clientCredentialPolicy = clientCredentialPolicy;
     loadParameters.shouldClearReferrerOnHTTPSToHTTPRedirect = shouldClearReferrerOnHTTPSToHTTPRedirect(webFrame ? protect(webFrame->coreLocalFrame()).get() : nullptr);
 
+#if USE(SOUP)
+    if (RefPtr page = document->page())
+        loadParameters.allowInvalidTLSCertificates = page->settings().allowInvalidTLSCertificates();
+#endif
     loadParameters.options = options;
     loadParameters.sourceOrigin = document->securityOrigin();
     loadParameters.topOrigin = document->topOrigin();

@@ -52,6 +52,7 @@ NetworkSessionSoup::NetworkSessionSoup(NetworkProcess& networkProcess, const Net
     // that carry no cookies and no credentials.
     , m_networkSessionWithoutCredentials(makeUnique<SoupNetworkSession>(m_sessionID))
 #endif
+    , m_hstsStorageDirectory(parameters.hstsStorageDirectory)
     , m_persistentCredentialStorageEnabled(parameters.persistentCredentialStorageEnabled)
 {
     CheckedPtr storageSession = networkStorageSession();
@@ -70,8 +71,8 @@ NetworkSessionSoup::NetworkSessionSoup(NetworkProcess& networkProcess, const Net
     else
         m_networkSession->setCookieJar(storageSession->cookieStorage());
 
-    if (!parameters.hstsStorageDirectory.isEmpty())
-        forEachSoupNetworkSession([&](auto& session) { session.setHSTSPersistentStorage(parameters.hstsStorageDirectory); });
+    if (!m_hstsStorageDirectory.isEmpty())
+        forEachSoupNetworkSession([&](auto& session) { session.setHSTSPersistentStorage(m_hstsStorageDirectory); });
 }
 
 NetworkSessionSoup::~NetworkSessionSoup()
@@ -108,31 +109,64 @@ SoupSession* NetworkSessionSoup::soupSession() const
 void NetworkSessionSoup::forEachSoupNetworkSession(NOESCAPE const Function<void(SoupNetworkSession&)>& function) const
 {
     function(*m_networkSession);
+    if (m_relaxedTLSNetworkSession)
+        function(*m_relaxedTLSNetworkSession);
 #if OS(DARWIN)
     function(*m_networkSessionWithoutCredentials);
+    if (m_relaxedTLSNetworkSessionWithoutCredentials)
+        function(*m_relaxedTLSNetworkSessionWithoutCredentials);
 #endif
 }
 
-SoupSession* NetworkSessionSoup::soupSessionForStoredCredentialsPolicy(StoredCredentialsPolicy storedCredentialsPolicy) const
+SoupNetworkSession& NetworkSessionSoup::soupNetworkSessionForStoredCredentialsPolicy(StoredCredentialsPolicy storedCredentialsPolicy, bool allowInvalidTLSCertificates)
 {
 #if OS(DARWIN)
-    if (storedCredentialsPolicy != StoredCredentialsPolicy::Use)
-        return m_networkSessionWithoutCredentials->soupSession();
+    if (storedCredentialsPolicy != StoredCredentialsPolicy::Use) {
+        if (!allowInvalidTLSCertificates)
+            return *m_networkSessionWithoutCredentials;
+        if (!m_relaxedTLSNetworkSessionWithoutCredentials)
+            m_relaxedTLSNetworkSessionWithoutCredentials = createRelaxedTLSSession(*m_networkSessionWithoutCredentials);
+        return *m_relaxedTLSNetworkSessionWithoutCredentials;
+    }
 #else
     UNUSED_PARAM(storedCredentialsPolicy);
 #endif
-    return m_networkSession->soupSession();
+    if (!allowInvalidTLSCertificates)
+        return *m_networkSession;
+    if (!m_relaxedTLSNetworkSession)
+        m_relaxedTLSNetworkSession = createRelaxedTLSSession(*m_networkSession);
+    return *m_relaxedTLSNetworkSession;
 }
 
-SoupNetworkSession& NetworkSessionSoup::soupNetworkSessionForStoredCredentialsPolicy(StoredCredentialsPolicy storedCredentialsPolicy) const
+std::unique_ptr<SoupNetworkSession> NetworkSessionSoup::createRelaxedTLSSession(SoupNetworkSession& strict) const
 {
-#if OS(DARWIN)
-    if (storedCredentialsPolicy != StoredCredentialsPolicy::Use)
-        return *m_networkSessionWithoutCredentials;
-#else
-    UNUSED_PARAM(storedCredentialsPolicy);
-#endif
-    return *m_networkSession;
+    auto session = makeUnique<SoupNetworkSession>(m_sessionID);
+    session->setIgnoreTLSErrors(true);
+    if (auto* jar = strict.cookieJar())
+        session->setCookieJar(jar);
+    soup_session_set_proxy_resolver(session->soupSession(), soup_session_get_proxy_resolver(strict.soupSession()));
+    soup_session_set_accept_language(session->soupSession(), soup_session_get_accept_language(strict.soupSession()));
+    if (!m_hstsStorageDirectory.isEmpty())
+        session->setHSTSPersistentStorage(m_hstsStorageDirectory);
+    return session;
+}
+
+bool NetworkSessionSoup::allowsInvalidTLSCertificatesForPage(std::optional<WebPageProxyIdentifier> pageID) const
+{
+    return pageID && m_pagesAllowingInvalidTLSCertificates.contains(*pageID);
+}
+
+void NetworkSessionSoup::setAllowInvalidTLSCertificatesForPage(WebPageProxyIdentifier pageID, bool allow)
+{
+    if (allow)
+        m_pagesAllowingInvalidTLSCertificates.add(pageID);
+    else
+        m_pagesAllowingInvalidTLSCertificates.remove(pageID);
+}
+
+void NetworkSessionSoup::removeWebPageNetworkParameters(WebPageProxyIdentifier pageID)
+{
+    m_pagesAllowingInvalidTLSCertificates.remove(pageID);
 }
 
 void NetworkSessionSoup::setAcceptLanguages(const UTF8CString& languages) const
@@ -158,11 +192,15 @@ void NetworkSessionSoup::setCookiePersistentStorage(const String& storagePath, S
     storageSession->setCookieStorage(WTF::move(jar));
 
     m_networkSession->setCookieJar(storageSession->cookieStorage());
+    if (m_relaxedTLSNetworkSession)
+        m_relaxedTLSNetworkSession->setCookieJar(storageSession->cookieStorage());
 }
 
 void NetworkSessionSoup::clearCredentials(WallTime)
 {
-    soup_auth_manager_clear_cached_credentials(SOUP_AUTH_MANAGER(soup_session_get_feature(soupSession(), SOUP_TYPE_AUTH_MANAGER)));
+    forEachSoupNetworkSession([](auto& session) {
+        soup_auth_manager_clear_cached_credentials(SOUP_AUTH_MANAGER(soup_session_get_feature(session.soupSession(), SOUP_TYPE_AUTH_MANAGER)));
+    });
 }
 
 bool NetworkSessionSoup::hasCompressionDictionarySupport() const
@@ -186,25 +224,29 @@ RefPtr<WebSocketTask> NetworkSessionSoup::createWebSocketTask(WebPageProxyIdenti
     soup_message_set_priority(soupMessage.get(), SOUP_MESSAGE_PRIORITY_NORMAL);
 #endif
 
+    auto& session = soupNetworkSessionForStoredCredentialsPolicy(StoredCredentialsPolicy::Use, allowsInvalidTLSCertificatesForPage(webPageProxyID));
     if (request.url().protocolIs("wss"_s)) {
-        g_signal_connect(soupMessage.get(), "accept-certificate", G_CALLBACK(+[](SoupMessage* message, GTlsCertificate* certificate, GTlsCertificateFlags errors,  NetworkSessionSoup* session) -> gboolean {
+        g_signal_connect(soupMessage.get(), "accept-certificate", G_CALLBACK(+[](SoupMessage* message, GTlsCertificate* certificate, GTlsCertificateFlags errors, SoupNetworkSession* session) -> gboolean {
             if (DeprecatedGlobalSettings::allowsAnySSLCertificate())
                 return TRUE;
 
-            return !session->soupNetworkSession().checkTLSErrors(soup_message_get_uri(message), certificate, errors);
-        }), this);
+            return !session->checkTLSErrors(soup_message_get_uri(message), certificate, errors);
+        }), &session);
     }
 
     bool shouldBlockCookies = protect(networkStorageSession())->shouldBlockCookies(request, frameID, webPageProxyID, networkProcess().shouldRelaxThirdPartyCookieBlockingForPage(webPageProxyID), WebCore::IsKnownCrossSiteTracker::No);
     if (shouldBlockCookies)
         soup_message_disable_feature(soupMessage.get(), SOUP_TYPE_COOKIE_JAR);
 
-    return WebSocketTask::create(channel, request, soupSession(), soupMessage.get(), protocol);
+    return WebSocketTask::create(channel, request, session.soupSession(), soupMessage.get(), protocol);
 }
 
 void NetworkSessionSoup::setIgnoreTLSErrors(bool ignoreTLSErrors)
 {
-    forEachSoupNetworkSession([&](auto& session) { session.setIgnoreTLSErrors(ignoreTLSErrors); });
+    m_networkSession->setIgnoreTLSErrors(ignoreTLSErrors);
+#if OS(DARWIN)
+    m_networkSessionWithoutCredentials->setIgnoreTLSErrors(ignoreTLSErrors);
+#endif
 }
 
 void NetworkSessionSoup::allowSpecificHTTPSCertificateForHost(const CertificateInfo& certificateInfo, const String& host)

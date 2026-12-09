@@ -258,6 +258,12 @@ AllowFileAccessFromFileURLs:
     default: true
     WebKit: false
 
+AllowInvalidTLSCertificates:
+  type: bool
+  status: embedder
+  excludeFrom: [ WebKitLegacy ]
+  defaultValue: false
+
 AllowMediaContentTypesRequiringHardwareSupportAsFallback:
   type: bool
   status: embedder

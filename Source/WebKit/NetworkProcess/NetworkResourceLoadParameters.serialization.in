@@ -51,6 +51,9 @@ enum class WebKit::NavigatingToAppBoundDomain : bool;
     bool allowPrivacyProxy;
     OptionSet<WebCore::AdvancedPrivacyProtections> advancedPrivacyProtections;
     uint64_t requiredCookiesVersion;
+#if USE(SOUP)
+    bool allowInvalidTLSCertificates;
+#endif
 
     Markable<WebCore::ResourceLoaderIdentifier> identifier;
 

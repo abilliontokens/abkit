@@ -42,7 +42,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -193,7 +192,6 @@ private:
     void applyDefaultUserAgent();
     void applyIdentity();
     bool decideNavigation(WebKitNavigationPolicyDecision*);
-    bool loadFailedWithTLSErrors(const char* uri, GTlsCertificate*);
     bool authenticate(WebKitAuthenticationRequest*);
 
     // BlockNetwork.cpp
@@ -331,9 +329,6 @@ private:
     std::optional<std::string> m_error;
 
     // Settings.
-    bool m_insecure { false };
-    // The hosts whose certificate the current navigation accepted (loadFailedWithTLSErrors()).
-    std::set<std::string> m_tlsAccepted;
     std::optional<std::pair<std::string, std::string>> m_credentials;
     std::optional<std::string> m_downloadDirectory;
     std::optional<std::vector<std::string>> m_allowedHosts;

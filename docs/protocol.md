@@ -99,7 +99,7 @@ A block is one web view. Ids are positive integers, never reused in a process. E
 | `agent` | `value` (string, or `null` for the host's default) | `{}` |
 | `appearance` | `value`: `dark`, `light`, `null` | `{}`; applies to every block of the process. `null` (the default) is the system's appearance: on macOS the Mac's own, dark or light, as in Safari; light elsewhere |
 | `allow` | `hosts` (exact names and `*.domain`, or `null`) | `{}` |
-| `insecure` | `value` | `{}`; `true` accepts invalid certificates |
+| `insecure` | `value` (boolean) | `{}`; `true` accepts invalid TLS certificates for this block's navigations and subresources, even when other blocks share its profile. `false` (the default) restores certificate verification for new requests |
 | `fileAccess` | `value` | `{}`; `true` lets a `file:` document read other files (fetch, XHR, frames, canvas pixels) as if they shared its origin, as Chromium's `--allow-file-access-from-files` does. Off by default; documents loaded afterwards see the change |
 | `muted` | `value` | `{}`; `true` silences the page's audio, every frame's, until `false` (the default) |
 | `credentials` | `username`, `password`, or neither | `{}` |

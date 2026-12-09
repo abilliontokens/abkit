@@ -9388,17 +9388,28 @@ void WebPageProxy::preferencesDidChange()
     // However, WebKitTestRunner depends on getting a preference change notification
     // even if nothing changed in UI process, so that overrides get removed.
 
+#if USE(SOUP)
+    std::optional<WebPreferencesStore> viewPreferences;
+    if (m_allowInvalidTLSCertificates) {
+        viewPreferences.emplace(preferencesStore());
+        viewPreferences->setBoolValueForKey(WebPreferencesKey::allowInvalidTLSCertificatesKey(), true);
+    }
+    const auto& store = viewPreferences ? *viewPreferences : preferencesStore();
+#else
+    const auto& store = preferencesStore();
+#endif
+
     // Preferences need to be updated during synchronous printing to make "print backgrounds" preference work when toggled from a print dialog checkbox.
     forEachWebContentProcess([&](auto& webProcess, auto pageID) {
         std::optional<uint64_t> sharedPreferencesVersion;
-        if (auto sharedPreferences = webProcess.updateSharedPreferences(preferencesStore()))
+        if (auto sharedPreferences = webProcess.updateSharedPreferences(store))
             sharedPreferencesVersion = sharedPreferences->version;
 
         if (m_isPerformingDOMPrintOperation) {
             ASSERT(!sharedPreferencesVersion);
-            webProcess.send(Messages::WebPage::PreferencesDidChangeDuringDOMPrintOperation(preferencesStore(), std::nullopt), pageID,  IPC::SendOption::DispatchMessageEvenWhenWaitingForUnboundedSyncReply);
+            webProcess.send(Messages::WebPage::PreferencesDidChangeDuringDOMPrintOperation(store, std::nullopt), pageID,  IPC::SendOption::DispatchMessageEvenWhenWaitingForUnboundedSyncReply);
         } else
-            webProcess.send(Messages::WebPage::PreferencesDidChange(preferencesStore(), sharedPreferencesVersion), pageID);
+            webProcess.send(Messages::WebPage::PreferencesDidChange(store, sharedPreferencesVersion), pageID);
     });
 
     protect(websiteDataStore())->propagateSettingUpdates();
@@ -9820,6 +9831,18 @@ void WebPageProxy::preconnectTo(ResourceRequest&& request, OptionSet<WebCore::Ad
     request.setPriority(ResourceLoadPriority::VeryHigh);
     protect(websiteDataStore->networkProcess())->preconnectTo(sessionID(), identifier(), webPageIDInMainFrameProcess(), WTF::move(request), storedCredentialsPolicy, isNavigatingToAppBoundDomain(), advancedPrivacyProtections);
 }
+
+#if USE(SOUP)
+void WebPageProxy::setAllowInvalidTLSCertificates(bool allow, CompletionHandler<void(bool)>&& completionHandler)
+{
+    if (m_allowInvalidTLSCertificates != allow) {
+        m_allowInvalidTLSCertificates = allow;
+        preferencesDidChange();
+    }
+    protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(
+        Messages::NetworkProcess::SetAllowInvalidTLSCertificatesForPage(sessionID(), identifier(), allow), WTF::move(completionHandler));
+}
+#endif
 
 void WebPageProxy::setCanUseCredentialStorage(bool canUseCredentialStorage)
 {
@@ -17091,6 +17114,10 @@ WebPageCreationParameters WebPageProxy::creationParameters(WebProcessProxy& proc
     parameters.viewSize = pageClient ? pageClient->viewSize() : WebCore::IntSize { };
     parameters.activityState = internals().activityState;
     parameters.store = preferencesStore();
+#if USE(SOUP)
+    if (m_allowInvalidTLSCertificates)
+        parameters.store.setBoolValueForKey(WebPreferencesKey::allowInvalidTLSCertificatesKey(), true);
+#endif
     parameters.isEditable = m_isEditable;
     parameters.underlayColor = internals().underlayColor;
     parameters.useFixedLayout = m_useFixedLayout;

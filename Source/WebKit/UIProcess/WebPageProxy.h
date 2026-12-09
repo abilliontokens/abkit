@@ -2769,6 +2769,10 @@ public:
 
     bool canUseCredentialStorage() { return m_canUseCredentialStorage; }
     void setCanUseCredentialStorage(bool);
+#if USE(SOUP)
+    void setAllowInvalidTLSCertificates(bool, CompletionHandler<void(bool)>&&);
+    bool allowsInvalidTLSCertificates() const { return m_allowInvalidTLSCertificates; }
+#endif
 
 #if ENABLE(PDF_HUD)
     void createPDFHUD(PDFPluginIdentifier, WebCore::FrameIdentifier, const WebCore::IntRect&);
@@ -4623,6 +4627,9 @@ private:
     bool m_userScriptsNotified { false };
     bool m_hasExecutedAppBoundBehaviorBeforeNavigation { false };
     bool m_canUseCredentialStorage { true };
+#if USE(SOUP)
+    bool m_allowInvalidTLSCertificates { false };
+#endif
 
     size_t m_suspendMediaPlaybackCounter { 0 };
 

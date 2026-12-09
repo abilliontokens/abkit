@@ -81,6 +81,9 @@ struct NetworkResourceLoadParameters {
     OptionSet<WebCore::AdvancedPrivacyProtections> advancedPrivacyProtections { };
 
     uint64_t requiredCookiesVersion { 0 };
+#if USE(SOUP)
+    bool allowInvalidTLSCertificates { false };
+#endif
 
     Markable<WebCore::ResourceLoaderIdentifier> identifier { };
     std::optional<SandboxExtensionHandle> resourceSandboxExtension { };

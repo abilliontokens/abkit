@@ -91,6 +91,11 @@ struct NetworkLoadParameters {
     bool siteIsolationEnabled { false };
 
     std::optional<CompressionDictionaryParameters> compressionDictionary { };
+
+#if USE(SOUP)
+    // Set by the resource loader so the cache and connection policies use the same snapshot.
+    std::optional<bool> allowInvalidTLSCertificates { };
+#endif
 };
 
 } // namespace WebKit

@@ -382,6 +382,9 @@ private:
 #endif
 
     WebCore::Timer m_bufferingTimer;
+#if USE(SOUP)
+    bool m_allowInvalidTLSCertificates { false };
+#endif
     RefPtr<NetworkCache::Cache> m_cache;
     WebCore::SharedBufferBuilder m_bufferedDataForCache;
     std::optional<NetworkCache::CompressionDictionaryEntry::Info> m_compressionDictionaryInfoForCache;

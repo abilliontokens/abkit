@@ -165,6 +165,7 @@ private:
 
     Markable<WebCore::FrameIdentifier> m_frameID;
     Markable<WebPageProxyIdentifier> m_webPageProxyID;
+    const bool m_allowInvalidTLSCertificates;
     State m_state { State::Suspended };
     WebCore::ContentSniffingPolicy m_shouldContentSniff;
     PreconnectOnly m_shouldPreconnectOnly { PreconnectOnly::No };

@@ -224,8 +224,15 @@ void Block::setInsecure(const Json& operation, const Reply& reply)
         reply->invalid("`value` must be true or false");
         return;
     }
-    m_insecure = *value;
-    reply->ok();
+    webkit_web_view_set_allow_invalid_tls_certificates(m_view.get(), *value, asyncReady, asyncData([reply](GObject* view, GAsyncResult* result) {
+        GError* error = nullptr;
+        if (!webkit_web_view_set_allow_invalid_tls_certificates_finish(WEBKIT_WEB_VIEW(view), result, &error)) {
+            reply->failed(error->message);
+            g_error_free(error);
+            return;
+        }
+        reply->ok();
+    }));
 }
 
 // What Chromium's --allow-file-access-from-files allows: a file: document reads other files (fetch, XHR, frames,
@@ -474,27 +481,6 @@ bool Block::decideNavigation(WebKitNavigationPolicyDecision* decision)
     auto event = eventOfType("blocked");
     event.setString("url", uri);
     record(std::move(event));
-    return true;
-}
-
-bool Block::loadFailedWithTLSErrors(const char* uri, GTlsCertificate* certificate)
-{
-    if (!m_insecure || !uri || !certificate)
-        return false;
-    auto host = hostOf(uri);
-    // A host whose certificate fails again after it was accepted (one that changes every connection) fails the load.
-    if (!host || !m_tlsAccepted.insert(*host).second)
-        return false;
-    // The certificate is accepted for its host, and the address loaded again.
-    webkit_network_session_allow_tls_certificate_for_host(m_session.get(), certificate, host->c_str());
-    // This load ends without its document.
-    m_loadFailed = true;
-    m_errorPage = std::nullopt;
-    runAfter(0, [weakThis = weak_from_this(), address = std::string(uri)] {
-        auto block = weakThis.lock();
-        if (block && !block->m_closed)
-            webkit_web_view_load_uri(block->m_view.get(), address.c_str());
-    });
     return true;
 }
 

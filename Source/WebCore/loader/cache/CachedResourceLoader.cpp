@@ -1265,6 +1265,10 @@ ResourceErrorOr<Ref<CachedResource>> CachedResourceLoader::requestResource(Cache
 
     request.updateReferrerPolicy(document ? document->referrerPolicy() : ReferrerPolicy::Default);
 
+#if USE(SOUP)
+    if (page->settings().allowInvalidTLSCertificates())
+        request.allowInvalidTLSCertificates();
+#endif
     if (InspectorInstrumentation::willIntercept(frame.ptr(), request.resourceRequest()))
         request.setCachingPolicy(CachingPolicy::DisallowCaching);
 

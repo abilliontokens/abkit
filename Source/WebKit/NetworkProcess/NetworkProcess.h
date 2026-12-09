@@ -621,6 +621,7 @@ private:
     
 #if USE(SOUP)
     void setIgnoreTLSErrors(PAL::SessionID, bool);
+    void setAllowInvalidTLSCertificatesForPage(PAL::SessionID, WebPageProxyIdentifier, bool, CompletionHandler<void(bool)>&&);
     void userPreferredLanguagesChanged(const Vector<String>&);
     void setNetworkProxySettings(PAL::SessionID, WebCore::SoupNetworkProxySettings&&);
     void setPersistentCredentialStorageEnabled(PAL::SessionID, bool);

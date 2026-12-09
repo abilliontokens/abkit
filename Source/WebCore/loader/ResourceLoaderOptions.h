@@ -251,6 +251,9 @@ struct ResourceLoaderOptions : public FetchOptions {
     String nonce;
     FetchingWorkerIdentifier workerIdentifier;
     URL workerURL;
+#if USE(SOUP)
+    bool allowInvalidTLSCertificates { false };
+#endif
 };
 
 } // namespace WebCore

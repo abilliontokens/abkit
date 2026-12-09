@@ -173,6 +173,15 @@ void NetworkProcess::setIgnoreTLSErrors(PAL::SessionID sessionID, bool ignoreTLS
         static_cast<NetworkSessionSoup&>(*session).setIgnoreTLSErrors(ignoreTLSErrors);
 }
 
+void NetworkProcess::setAllowInvalidTLSCertificatesForPage(PAL::SessionID sessionID, WebPageProxyIdentifier pageID, bool allow, CompletionHandler<void(bool)>&& completionHandler)
+{
+    auto* session = networkSession(sessionID);
+    if (!session)
+        return completionHandler(false);
+    static_cast<NetworkSessionSoup&>(*session).setAllowInvalidTLSCertificatesForPage(pageID, allow);
+    completionHandler(true);
+}
+
 void NetworkProcess::allowSpecificHTTPSCertificateForHost(PAL::SessionID sessionID, const CertificateInfo& certificateInfo, const String& host)
 {
     if (auto* session = networkSession(sessionID))

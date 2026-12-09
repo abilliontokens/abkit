@@ -73,6 +73,13 @@ public:
 
     bool allowsCaching() const { return m_options.cachingPolicy == CachingPolicy::AllowCaching || m_options.cachingPolicy == CachingPolicy::AllowCachingMainResourcePrefetch; }
     void setCachingPolicy(CachingPolicy policy) { m_options.cachingPolicy = policy;  }
+#if USE(SOUP)
+    void allowInvalidTLSCertificates()
+    {
+        m_options.allowInvalidTLSCertificates = true;
+        m_options.cachingPolicy = CachingPolicy::DisallowCaching;
+    }
+#endif
 
     // Whether this request should impact request counting and delay window.onload.
     bool ignoreForRequestCount() const { return m_ignoreForRequestCount; }

@@ -3959,6 +3959,52 @@ void webkit_web_view_set_is_muted(WebKitWebView* webView, gboolean muted)
 }
 
 /**
+ * webkit_web_view_set_allow_invalid_tls_certificates:
+ * @web_view: a #WebKitWebView
+ * @allow: whether to accept invalid TLS certificates
+ * @callback: (scope async): a #GAsyncReadyCallback
+ * @user_data: (closure): user data for @callback
+ *
+ * Sets whether requests from @web_view accept invalid TLS certificates.
+ * Other views in the same #WebKitNetworkSession are not affected.
+ *
+ * Since: 2.56
+ */
+void webkit_web_view_set_allow_invalid_tls_certificates(WebKitWebView* webView, gboolean allow, GAsyncReadyCallback callback, gpointer userData)
+{
+    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
+
+    auto task = adoptGRef(g_task_new(webView, nullptr, callback, userData));
+    getPage(webView).setAllowInvalidTLSCertificates(allow, [task = WTF::move(task)](bool succeeded) {
+        if (!succeeded) {
+            g_task_return_new_error_literal(task.get(), G_IO_ERROR, G_IO_ERROR_CLOSED, "Could not set the TLS policy");
+            return;
+        }
+        g_task_return_boolean(task.get(), TRUE);
+    });
+}
+
+/**
+ * webkit_web_view_set_allow_invalid_tls_certificates_finish:
+ * @web_view: a #WebKitWebView
+ * @result: a #GAsyncResult
+ * @error: return location for error or %NULL to ignore
+ *
+ * Finishes setting whether @web_view accepts invalid TLS certificates.
+ *
+ * Returns: whether the policy was set
+ *
+ * Since: 2.56
+ */
+gboolean webkit_web_view_set_allow_invalid_tls_certificates_finish(WebKitWebView* webView, GAsyncResult* result, GError** error)
+{
+    g_return_val_if_fail(WEBKIT_IS_WEB_VIEW(webView), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, webView), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/**
  * webkit_web_view_get_is_muted:
  * @web_view: a #WebKitWebView
  *

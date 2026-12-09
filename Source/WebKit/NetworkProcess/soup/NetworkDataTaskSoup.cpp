@@ -66,6 +66,7 @@ NetworkDataTaskSoup::NetworkDataTaskSoup(NetworkSession& session, NetworkDataTas
     : NetworkDataTask(session, client, parameters.request, parameters.storedCredentialsPolicy, parameters.shouldClearReferrerOnHTTPSToHTTPRedirect, parameters.isMainFrameNavigation, parameters.isInitiatedByWorker)
     , m_frameID(parameters.webFrameID)
     , m_webPageProxyID(parameters.webPageProxyID)
+    , m_allowInvalidTLSCertificates(parameters.allowInvalidTLSCertificates ? *parameters.allowInvalidTLSCertificates : static_cast<NetworkSessionSoup&>(session).allowsInvalidTLSCertificatesForPage(parameters.webPageProxyID))
     , m_shouldContentSniff(parameters.contentSniffingPolicy)
     , m_shouldPreconnectOnly(parameters.shouldPreconnectOnly)
     , m_sourceOrigin(parameters.sourceOrigin)
@@ -628,12 +629,12 @@ bool NetworkDataTaskSoup::persistentCredentialStorageEnabled() const
 
 SoupSession* NetworkDataTaskSoup::soupSession() const
 {
-    return static_cast<NetworkSessionSoup&>(*m_session).soupSessionForStoredCredentialsPolicy(m_storedCredentialsPolicy);
+    return soupNetworkSession().soupSession();
 }
 
 SoupNetworkSession& NetworkDataTaskSoup::soupNetworkSession() const
 {
-    return static_cast<NetworkSessionSoup&>(*m_session).soupNetworkSessionForStoredCredentialsPolicy(m_storedCredentialsPolicy);
+    return static_cast<NetworkSessionSoup&>(*m_session).soupNetworkSessionForStoredCredentialsPolicy(m_storedCredentialsPolicy, m_allowInvalidTLSCertificates);
 }
 
 void NetworkDataTaskSoup::applyAuthenticationToRequest(ResourceRequest& request)

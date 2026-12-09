@@ -530,9 +530,6 @@ void Block::connectSignals()
     g_signal_connect(view, "load-failed", G_CALLBACK(+[](WebKitWebView*, WebKitLoadEvent, const char* uri, GError* error, gpointer block) -> gboolean {
         return static_cast<Block*>(block)->loadFailed(uri, error);
     }), this);
-    g_signal_connect(view, "load-failed-with-tls-errors", G_CALLBACK(+[](WebKitWebView*, const char* uri, GTlsCertificate* certificate, GTlsCertificateFlags, gpointer block) -> gboolean {
-        return static_cast<Block*>(block)->loadFailedWithTLSErrors(uri, certificate);
-    }), this);
     g_signal_connect(view, "web-process-terminated", G_CALLBACK(+[](WebKitWebView*, WebKitWebProcessTerminationReason reason, gpointer block) {
         static_cast<Block*>(block)->webProcessTerminated(reason);
     }), this);
@@ -638,8 +635,6 @@ void Block::loadChanged(WebKitLoadEvent loadEvent)
     case WEBKIT_LOAD_FINISHED: {
         bool errorPage = std::exchange(m_errorPageShown, false);
         bool failed = std::exchange(m_loadFailed, false);
-        if (!failed)
-            m_tlsAccepted.clear();
         if (!errorPage && !failed) {
             auto event = eventOfType("loaded");
             event.setString("url", url);
@@ -964,7 +959,6 @@ void Block::failPageCalls(bool all, const char* ending)
 
 void Block::startNavigation(std::function<void()>&& navigate)
 {
-    m_tlsAccepted.clear();
     // The client's navigation is no error page the engine loads for the last failure, even to the same address.
     m_errorPage = std::nullopt;
     // A page that answers nothing would not take the navigation up either: it goes to a new web process.

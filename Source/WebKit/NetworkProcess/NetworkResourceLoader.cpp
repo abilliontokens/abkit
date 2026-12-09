@@ -46,6 +46,9 @@
 #include "NetworkProcessProxyMessages.h"
 #include "NetworkSchemeRegistry.h"
 #include "NetworkSession.h"
+#if USE(SOUP)
+#include "NetworkSessionSoup.h"
+#endif
 #include "NetworkStorageManager.h"
 #include "NetworkStorageSession.h"
 #include "PreconnectTask.h"
@@ -189,8 +192,16 @@ NetworkResourceLoader::NetworkResourceLoader(NetworkResourceLoadParameters&& par
 {
     ASSERT(RunLoop::isMain());
 
-    if (CheckedPtr session = NetworkProcess::singleton().networkSession(sessionID()))
-        m_cache = session->cache();
+    if (CheckedPtr session = NetworkProcess::singleton().networkSession(sessionID())) {
+#if USE(SOUP)
+        // Both the view's policy and this request must opt in. A request already
+        // using the web process's memory cache must not acquire a relaxed connection
+        // if the view's policy changes while it is being scheduled.
+        m_allowInvalidTLSCertificates = m_parameters.allowInvalidTLSCertificates && static_cast<NetworkSessionSoup&>(*session).allowsInvalidTLSCertificatesForPage(webPageProxyID());
+        if (!m_allowInvalidTLSCertificates)
+#endif
+            m_cache = session->cache();
+    }
 
     NetworkLoadChecker::LoadType requestLoadType = isMainFrameLoad() ? NetworkLoadChecker::LoadType::MainFrame : NetworkLoadChecker::LoadType::Other;
     lazyInitialize(m_networkLoadChecker, NetworkLoadChecker::create(this,  &connection.schemeRegistry(), FetchOptions { m_parameters.options },
@@ -473,6 +484,9 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
 
     NetworkLoadParameters parameters = m_parameters.networkLoadParameters();
     parameters.networkActivityTracker = m_networkActivityTracker;
+#if USE(SOUP)
+    parameters.allowInvalidTLSCertificates = m_allowInvalidTLSCertificates;
+#endif
     if (parameters.storedCredentialsPolicy == WebCore::StoredCredentialsPolicy::Use && m_networkLoadChecker)
         parameters.storedCredentialsPolicy = m_networkLoadChecker->storedCredentialsPolicy();
 
@@ -2147,8 +2161,10 @@ void NetworkResourceLoader::didFinishWithRedirectResponse(WebCore::ResourceReque
     redirectResponse.setType(ResourceResponse::Type::Opaqueredirect);
     if (!isCrossOriginPrefetch())
         didReceiveResponse(WTF::move(redirectResponse), PrivateRelayed::No, [] (auto) { });
-    else if (CheckedPtr session = protect(NetworkProcess::singleton())->networkSession(sessionID()))
-        session->prefetchCache().storeRedirect(request.url(), WTF::move(redirectResponse), WTF::move(redirectRequest));
+    else if (canUseCache(request)) {
+        if (CheckedPtr session = protect(NetworkProcess::singleton())->networkSession(sessionID()))
+            session->prefetchCache().storeRedirect(request.url(), WTF::move(redirectResponse), WTF::move(redirectRequest));
+    }
 
     WebCore::NetworkLoadMetrics networkLoadMetrics;
     networkLoadMetrics.markComplete();

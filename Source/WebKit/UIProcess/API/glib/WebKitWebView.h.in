@@ -541,6 +541,18 @@ webkit_web_view_set_is_muted                         (WebKitWebView             
 WEBKIT_API gboolean
 webkit_web_view_get_is_muted                         (WebKitWebView             *web_view);
 
+WEBKIT_API void
+webkit_web_view_set_allow_invalid_tls_certificates    (WebKitWebView             *web_view,
+                                                      gboolean                   allow,
+                                                      GAsyncReadyCallback        callback,
+                                                      gpointer                   user_data);
+
+WEBKIT_API gboolean
+webkit_web_view_set_allow_invalid_tls_certificates_finish
+                                                     (WebKitWebView             *web_view,
+                                                      GAsyncResult              *result,
+                                                      GError                   **error);
+
 WEBKIT_API guint64
 webkit_web_view_get_page_id                          (WebKitWebView             *web_view);
 

@@ -63,8 +63,10 @@ public:
     // The soup session a request with the given stored-credentials policy is sent on. On Darwin a
     // request that does not use stored credentials goes on a separate session, so that it can never
     // share a connection with one that does, as CFNetwork does on the Cocoa ports.
-    SoupSession* soupSessionForStoredCredentialsPolicy(WebCore::StoredCredentialsPolicy) const;
-    WebCore::SoupNetworkSession& soupNetworkSessionForStoredCredentialsPolicy(WebCore::StoredCredentialsPolicy) const;
+    WebCore::SoupNetworkSession& soupNetworkSessionForStoredCredentialsPolicy(WebCore::StoredCredentialsPolicy, bool allowInvalidTLSCertificates);
+
+    bool allowsInvalidTLSCertificatesForPage(std::optional<WebPageProxyIdentifier>) const;
+    void setAllowInvalidTLSCertificatesForPage(WebPageProxyIdentifier, bool);
 
     void setCookiePersistentStorage(const String& storagePath, SoupCookiePersistentStorageType);
     void setAcceptLanguages(const UTF8CString&) const;
@@ -83,6 +85,9 @@ private:
     void dataTaskWithRequest(WebPageProxyIdentifier, WebCore::ResourceRequest&&, const std::optional<WebCore::SecurityOriginData>& topOrigin, CompletionHandler<void(DataTaskIdentifier)>&&) final;
     void cancelDataTask(DataTaskIdentifier) final;
 
+    void removeWebPageNetworkParameters(WebPageProxyIdentifier) final;
+    std::unique_ptr<WebCore::SoupNetworkSession> createRelaxedTLSSession(WebCore::SoupNetworkSession&) const;
+
     void forEachSoupNetworkSession(NOESCAPE const Function<void(WebCore::SoupNetworkSession&)>&) const;
 
     const std::unique_ptr<WebCore::SoupNetworkSession> m_networkSession;
@@ -90,6 +95,13 @@ private:
     // Sessions that do not carry cookies or credentials and pool their own connections.
     const std::unique_ptr<WebCore::SoupNetworkSession> m_networkSessionWithoutCredentials;
 #endif
+    // Separate connection pools: a strict load must not reuse a connection that bypassed verification.
+    std::unique_ptr<WebCore::SoupNetworkSession> m_relaxedTLSNetworkSession;
+#if OS(DARWIN)
+    std::unique_ptr<WebCore::SoupNetworkSession> m_relaxedTLSNetworkSessionWithoutCredentials;
+#endif
+    HashSet<WebPageProxyIdentifier> m_pagesAllowingInvalidTLSCertificates;
+    const String m_hstsStorageDirectory;
     bool m_persistentCredentialStorageEnabled { true };
     HashMap<DataTaskIdentifier, Ref<DataTaskLoad>> m_dataTaskLoads;
 };
