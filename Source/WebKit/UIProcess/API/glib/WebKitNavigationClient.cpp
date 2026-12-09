@@ -20,6 +20,7 @@
 #include "config.h"
 #include "WebKitNavigationClient.h"
 
+#include "APINavigation.h"
 #include "APINavigationAction.h"
 #include "APINavigationClient.h"
 #include "FrameInfoData.h"
@@ -31,6 +32,7 @@
 #include "WebKitResponsePolicyDecisionPrivate.h"
 #include "WebKitURIResponsePrivate.h"
 #include "WebKitWebContextPrivate.h"
+#include "WebKitWebResourceLoadManager.h"
 #include "WebKitWebViewPrivate.h"
 #include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GUniquePtr.h>
@@ -61,11 +63,13 @@ private:
         webkitWebViewLoadChanged(m_webView, WEBKIT_LOAD_REDIRECTED);
     }
 
-    void didFailProvisionalNavigationWithError(WebPageProxy&, FrameInfoData&& frameInfo, API::Navigation*, const URL&, const ResourceError& resourceError, API::Object* /* userData */) override
+    void didFailProvisionalNavigationWithError(WebPageProxy&, FrameInfoData&& frameInfo, API::Navigation* navigation, const URL&, const ResourceError& resourceError, API::Object* /* userData */) override
     {
         RefPtr frame = WebFrameProxy::webFrame(frameInfo.frameID);
         if (!frame || !frame->isMainFrame())
             return;
+        if (navigation)
+            webkitWebViewGetWebResourceLoadManager(m_webView)->didFailMainResourceTransfer(navigation->navigationID(), resourceError);
         GUniquePtr<GError> error(g_error_new_literal(gQuarkFromString(resourceError.domain().utf8()),
             toWebKitError(resourceError.errorCode()), resourceError.localizedDescription().utf8().legacyCStringPointer()));
         if (resourceError.tlsErrors()) {

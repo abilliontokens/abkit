@@ -25,8 +25,9 @@
 #include <WebCore/ResourceResponse.h>
 
 WebKitWebResource* webkitWebResourceCreate(WebKit::WebFrameProxy&, const WebCore::ResourceRequest&);
+void webkitWebResourceSetFrame(WebKitWebResource*, WebKit::WebFrameProxy&);
 void webkitWebResourceSentRequest(WebKitWebResource*, WebCore::ResourceRequest&&, WebCore::ResourceResponse&&);
 void webkitWebResourceSetResponse(WebKitWebResource*, WebCore::ResourceResponse&&);
 void webkitWebResourceFinished(WebKitWebResource*);
-void webkitWebResourceFailed(WebKitWebResource*, WebCore::ResourceError&&);
+void webkitWebResourceFailed(WebKitWebResource*, const WebCore::ResourceError&);
 bool webkitWebResourceIsMainResource(WebKitWebResource*);

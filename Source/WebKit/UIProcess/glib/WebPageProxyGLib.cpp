@@ -31,6 +31,7 @@
 #include "WebKitWebResourceLoadManager.h"
 #include "WebPageProxyInternals.h"
 #include "WebPreferences.h"
+#include "WebProcessProxy.h"
 #include <WebCore/NotImplemented.h>
 #include <WebCore/SearchPopupMenu.h>
 #include <WebCore/UserAgent.h>
@@ -62,28 +63,34 @@ void WebPageProxy::loadRecentSearches(IPC::Connection&, const String&, Completio
     completionHandler({ });
 }
 
-void WebPageProxy::didInitiateLoadForResource(WebCore::ResourceLoaderIdentifier resourceID, WebCore::FrameIdentifier frameID, WebCore::ResourceRequest&& request)
+void WebPageProxy::didInitiateLoadForResource(IPC::Connection& connection, WebCore::ResourceLoaderIdentifier resourceID, WebCore::FrameIdentifier frameID, std::optional<WebCore::NavigationIdentifier> navigationID, WebCore::ResourceRequest&& request)
 {
     if (auto* manager = pageClient() ? pageClient()->webResourceLoadManager() : nullptr)
-        manager->didInitiateLoad(resourceID, frameID, WTF::move(request));
+        manager->didInitiateLoad({ resourceID, WebProcessProxy::fromConnection(connection)->coreProcessIdentifier() }, frameID, navigationID, WTF::move(request));
 }
 
-void WebPageProxy::didSendRequestForResource(WebCore::ResourceLoaderIdentifier resourceID, WebCore::FrameIdentifier frameID, WebCore::ResourceRequest&& request, WebCore::ResourceResponse&& redirectResponse)
+void WebPageProxy::didSendRequestForResource(IPC::Connection& connection, WebCore::ResourceLoaderIdentifier resourceID, WebCore::FrameIdentifier frameID, WebCore::ResourceRequest&& request, WebCore::ResourceResponse&& redirectResponse)
 {
     if (auto* manager = pageClient() ? pageClient()->webResourceLoadManager() : nullptr)
-        manager->didSendRequest(resourceID, frameID, WTF::move(request), WTF::move(redirectResponse));
+        manager->didSendRequest({ resourceID, WebProcessProxy::fromConnection(connection)->coreProcessIdentifier() }, frameID, WTF::move(request), WTF::move(redirectResponse));
 }
 
-void WebPageProxy::didReceiveResponseForResource(WebCore::ResourceLoaderIdentifier resourceID, WebCore::FrameIdentifier frameID, WebCore::ResourceResponse&& response)
+void WebPageProxy::didReceiveResponseForResource(IPC::Connection& connection, WebCore::ResourceLoaderIdentifier resourceID, WebCore::FrameIdentifier frameID, WebCore::ResourceResponse&& response)
 {
     if (auto* manager = pageClient() ? pageClient()->webResourceLoadManager() : nullptr)
-        manager->didReceiveResponse(resourceID, frameID, WTF::move(response));
+        manager->didReceiveResponse({ resourceID, WebProcessProxy::fromConnection(connection)->coreProcessIdentifier() }, frameID, WTF::move(response));
 }
 
-void WebPageProxy::didFinishLoadForResource(WebCore::ResourceLoaderIdentifier resourceID, WebCore::FrameIdentifier frameID, WebCore::ResourceError&& error)
+void WebPageProxy::didFinishLoadForResource(IPC::Connection& connection, WebCore::ResourceLoaderIdentifier resourceID, WebCore::FrameIdentifier frameID, WebCore::ResourceError&& error)
 {
     if (auto* manager = pageClient() ? pageClient()->webResourceLoadManager() : nullptr)
-        manager->didFinishLoad(resourceID, frameID, WTF::move(error));
+        manager->didFinishLoad({ resourceID, WebProcessProxy::fromConnection(connection)->coreProcessIdentifier() }, frameID, WTF::move(error));
+}
+
+void WebPageProxy::willTransferMainResourceLoad(WebCore::NavigationIdentifier navigationID, WebCore::ProcessIdentifier source, WebCore::ProcessIdentifier destination)
+{
+    if (auto* manager = pageClient() ? pageClient()->webResourceLoadManager() : nullptr)
+        manager->willTransferMainResourceLoad(navigationID, source, destination);
 }
 
 void WebPageProxy::scheduleActivityStateUpdate()

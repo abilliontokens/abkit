@@ -22,7 +22,11 @@
 #include "WebKitWebResource.h"
 #include "WebKitWebView.h"
 #include <WebCore/GlobalFrameIdentifier.h>
+#include <WebCore/NavigationIdentifier.h>
+#include <WebCore/PageIdentifier.h>
+#include <WebCore/ProcessQualified.h>
 #include <WebCore/ResourceLoaderIdentifier.h>
+#include <variant>
 #include <wtf/HashMap.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/glib/GRefPtr.h>
@@ -41,14 +45,41 @@ public:
     explicit WebKitWebResourceLoadManager(WebKitWebView*);
     ~WebKitWebResourceLoadManager();
 
-    void didInitiateLoad(WebCore::ResourceLoaderIdentifier, WebCore::FrameIdentifier, WebCore::ResourceRequest&&);
-    void didSendRequest(WebCore::ResourceLoaderIdentifier, WebCore::FrameIdentifier, WebCore::ResourceRequest&&, WebCore::ResourceResponse&&);
-    void didReceiveResponse(WebCore::ResourceLoaderIdentifier, WebCore::FrameIdentifier, WebCore::ResourceResponse&&);
-    void didFinishLoad(WebCore::ResourceLoaderIdentifier, WebCore::FrameIdentifier, WebCore::ResourceError&&);
+    void didInitiateLoad(WebCore::ScopedResourceLoaderIdentifier, WebCore::FrameIdentifier, std::optional<WebCore::NavigationIdentifier>, WebCore::ResourceRequest&&);
+    void didSendRequest(WebCore::ScopedResourceLoaderIdentifier, WebCore::FrameIdentifier, WebCore::ResourceRequest&&, WebCore::ResourceResponse&&);
+    void didReceiveResponse(WebCore::ScopedResourceLoaderIdentifier, WebCore::FrameIdentifier, WebCore::ResourceResponse&&);
+    void didFinishLoad(WebCore::ScopedResourceLoaderIdentifier, WebCore::FrameIdentifier, WebCore::ResourceError&&);
+    void willTransferMainResourceLoad(WebCore::NavigationIdentifier, WebCore::ProcessIdentifier source, WebCore::ProcessIdentifier destination);
+    void didFailMainResourceTransfer(WebCore::NavigationIdentifier, const WebCore::ResourceError&);
+    void provisionalPageWillResumeMainResourceTransfer(WebCore::NavigationIdentifier, WebCore::ProcessIdentifier, WebCore::PageIdentifier);
+    void didDestroyProvisionalPage(WebCore::PageIdentifier);
 
 private:
+    using ResourceKey = std::tuple<WebCore::ResourceLoaderIdentifier, WebCore::FrameIdentifier, WebCore::ProcessIdentifier>;
+    struct MainResourceLoad {
+        WebCore::NavigationIdentifier navigationID;
+        ResourceKey key;
+    };
+    struct AdoptedMainResource {
+        ResourceKey key;
+        bool suppressInitialRequest { true };
+    };
+    struct MainResourceTransfer {
+        WebCore::NavigationIdentifier navigationID;
+        WebCore::ProcessIdentifier destination;
+        std::variant<GRefPtr<WebKitWebResource>, AdoptedMainResource> resource;
+        std::optional<WebCore::PageIdentifier> provisionalPageID;
+    };
+
+    AdoptedMainResource* adoptedMainResource(const ResourceKey&);
+    GRefPtr<WebKitWebResource> takeResource(const ResourceKey&);
+    GRefPtr<WebKitWebResource> takeMainResourceTransfer();
+    void cancelMainResourceTransfer();
+
     WebKitWebView* m_webView { nullptr };
-    HashMap<std::pair<WebCore::ResourceLoaderIdentifier, WebCore::FrameIdentifier>, GRefPtr<WebKitWebResource>> m_resources;
+    HashMap<ResourceKey, GRefPtr<WebKitWebResource>> m_resources;
+    std::optional<MainResourceLoad> m_mainResourceLoad;
+    std::optional<MainResourceTransfer> m_mainResourceTransfer;
 };
 
 } // namespace WebKit

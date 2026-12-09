@@ -67,6 +67,10 @@
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
 
+#if PLATFORM(GTK) || PLATFORM(WPE)
+#include "WebKitWebResourceLoadManager.h"
+#endif
+
 // FIXME: https://bugs.webkit.org/show_bug.cgi?id=306415
 #if ENABLE(BACK_FORWARD_LIST_SWIFT)
 #include "WebBackForwardListSwiftUtilities.h"
@@ -166,6 +170,15 @@ ProvisionalPageProxy::ProvisionalPageProxy(WebPageProxy& page, Ref<FrameProcess>
     }
 
     initializeWebPage(websitePolicies, suspendedPage);
+
+#if PLATFORM(GTK) || PLATFORM(WPE)
+    if (m_isProcessSwappingOnNavigationResponse) {
+        if (RefPtr pageClient = page.pageClient()) {
+            if (auto* manager = pageClient->webResourceLoadManager())
+                manager->provisionalPageWillResumeMainResourceTransfer(m_navigationID, this->process().coreProcessIdentifier(), m_webPageID);
+        }
+    }
+#endif
 }
 
 ProvisionalPageProxy::~ProvisionalPageProxy()
@@ -181,6 +194,12 @@ ProvisionalPageProxy::~ProvisionalPageProxy()
 
     if (!m_wasCommitted && m_page) {
         Ref page = *m_page;
+#if PLATFORM(GTK) || PLATFORM(WPE)
+        if (RefPtr pageClient = page->pageClient()) {
+            if (auto* manager = pageClient->webResourceLoadManager())
+                manager->didDestroyProvisionalPage(m_webPageID);
+        }
+#endif
         page->inspectorController().willDestroyProvisionalPage(*this, m_mainFrame->frameID(), protect(m_frameProcess->process())->coreProcessIdentifier());
 
         RefPtr dataStore = process->websiteDataStore();
@@ -786,6 +805,7 @@ void ProvisionalPageProxy::didReceiveMessage(IPC::Connection& connection, IPC::D
         || decoder.messageName() == Messages::WebPageProxy::DidInitiateLoadForResource::name()
         || decoder.messageName() == Messages::WebPageProxy::DidSendRequestForResource::name()
         || decoder.messageName() == Messages::WebPageProxy::DidReceiveResponseForResource::name()
+        || decoder.messageName() == Messages::WebPageProxy::DidFinishLoadForResource::name()
 #endif
 #if ENABLE(CONTENT_EXTENSIONS)
         || decoder.messageName() == Messages::WebPageProxy::ContentRuleListNotification::name()

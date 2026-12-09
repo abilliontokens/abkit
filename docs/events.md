@@ -38,7 +38,8 @@ Reported without any script in the page, each with `ts` (epoch milliseconds). Th
 - `console`: `level` (`log`, `info`, `warning`, `error`, `debug`), `text`, `source` (`javascript` for an
   uncaught exception, `console-api`, `network`, `security`, `other`), `url`, `line`.
 - `request`: `id` (unique in the block), `url`, `method`, `headers`, `main`. A redirect repeats it with the
-  same `id`.
+  same `id`. A document whose load continues in a different web process keeps its `id` and does not
+  report a failure for the old process's part of the load.
 - `response`: `id`, `url`, `status`, `mime`, `headers`, `main`.
 - `requestFinished`: `id`, `length` (the declared `Content-Length`, 0 when there is none).
 - `requestFailed`: `id`, `url`, `error`.

@@ -12719,13 +12719,16 @@ void WebPageProxy::performProcessSwapForNavigationResponse(API::Navigation& navi
         if (!processLoadingNavigation)
             return completionHandler(NavigationResponseWithoutProcessSwap::CancelLoad);
 
+        auto destinationWebProcessIdentifier = processForNavigation->coreProcessIdentifier();
+#if PLATFORM(GTK) || PLATFORM(WPE)
+        willTransferMainResourceLoad(navigationID, loadingWebProcess, destinationWebProcessIdentifier);
+#endif
+
         // A provisional page that is loading the navigation is cancelled when the navigation continues in the new process.
         if (processLoadingNavigation == m_legacyMainFrameProcess.ptr())
             send(Messages::WebPage::StopLoadingDueToProcessSwap(navigationID));
 
         removeSuspendedPagesBeforeNavigation(processForNavigation);
-
-        auto destinationWebProcessIdentifier = processForNavigation->coreProcessIdentifier();
 
         continueNavigationInNewProcess(*navigation, *mainFrame, nullptr, browsingContextGroupForSwap, WTF::move(processForNavigation), ProcessSwapRequestedByClient::No, ShouldTreatAsContinuingLoad::YesAfterProvisionalLoadStarted, existingNetworkResourceLoadIdentifierToResume, LoadedWebArchive::No, NavigationUpgradeToHTTPSBehavior::BasedOnPolicy, nullptr, originalNavigationStartTime, std::nullopt);
         completionHandler(destinationWebProcessIdentifier);

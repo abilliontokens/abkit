@@ -251,6 +251,11 @@ WebKitWebResource* webkitWebResourceCreate(WebFrameProxy& frame, const WebCore::
     return resource;
 }
 
+void webkitWebResourceSetFrame(WebKitWebResource* resource, WebFrameProxy& frame)
+{
+    resource->priv->frame = &frame;
+}
+
 void webkitWebResourceSentRequest(WebKitWebResource* resource, WebCore::ResourceRequest&& request, WebCore::ResourceResponse&& redirectResponse)
 {
     GRefPtr<WebKitURIRequest> uriRequest = adoptGRef(webkitURIRequestCreateForResourceRequest(request));
@@ -270,7 +275,7 @@ void webkitWebResourceFinished(WebKitWebResource* resource)
     g_signal_emit(resource, signals[FINISHED], 0, nullptr);
 }
 
-void webkitWebResourceFailed(WebKitWebResource* resource, WebCore::ResourceError&& resourceError)
+void webkitWebResourceFailed(WebKitWebResource* resource, const WebCore::ResourceError& resourceError)
 {
     if (resourceError.tlsErrors())
         g_signal_emit(resource, signals[FAILED_WITH_TLS_ERRORS], 0, resourceError.certificate(), static_cast<GTlsCertificateFlags>(resourceError.tlsErrors()));
