@@ -4264,7 +4264,10 @@ void WebPage::updateDrawingAreaLayerTreeFreezeState()
     }
 #endif
 
-    drawingArea->setLayerTreeStateIsFrozen(!!m_layerTreeFreezeReasons);
+    auto reasons = m_layerTreeFreezeReasons;
+    if (!m_pageTransitionHoldsFrame)
+        reasons.remove(LayerTreeFreezeReason::PageTransition);
+    drawingArea->setLayerTreeStateIsFrozen(!reasons.isEmpty());
 }
 
 void WebPage::updateFrameScrollingMode(FrameIdentifier frameID, ScrollbarMode scrollingMode)
@@ -5209,6 +5212,11 @@ void WebPage::setActivityState(OptionSet<ActivityState> activityState, ActivityS
 
 void WebPage::didStartPageTransition()
 {
+    // The layer tree is frozen so that the frame shown keeps showing until the new page has something to show.
+    // A page whose composition is suppressed shows none: nothing holds its rendering, and when the suppression
+    // is lifted for a frame (an embedder's capture), it renders the page as it is, the old one or the new.
+    if (RefPtr page = m_page)
+        m_pageTransitionHoldsFrame = !page->settings().compositionSuppressed();
     freezeLayerTree(LayerTreeFreezeReason::PageTransition);
 
 #if HAVE(TOUCH_BAR)
@@ -5859,6 +5867,12 @@ void WebPage::updatePreferences(const WebPreferencesStore& store)
 
     if (RefPtr drawingArea = m_drawingArea)
         drawingArea->updatePreferences(store);
+
+    // Suppressed, the page no longer shows the frame a transition under way holds (see didStartPageTransition()).
+    if (settings.compositionSuppressed() && m_pageTransitionHoldsFrame) {
+        m_pageTransitionHoldsFrame = false;
+        updateDrawingAreaLayerTreeFreezeState();
+    }
 
 #if ENABLE(GPU_PROCESS) && !PLATFORM(COCOA)
     WebProcess::singleton().setUseGPUProcessForDOMRendering(m_shouldRenderDOMInGPUProcess && DrawingArea::supportsGPUProcessRendering());

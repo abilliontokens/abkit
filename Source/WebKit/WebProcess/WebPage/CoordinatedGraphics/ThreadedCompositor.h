@@ -91,7 +91,13 @@ public:
 
     void invalidate();
     void suspend();
-    void resume();
+    // OfRenderingUpdate: the first frame rendered is that of the next rendering update, the scene it flushed with
+    // its tiles painted; nothing renders before it.
+    enum class FirstFrame : bool { Any, OfRenderingUpdate };
+    void resume(FirstFrame = FirstFrame::Any);
+    // Takes back, while suspended, the composition requested for a rendering update that was not rendered, and
+    // gives the function it was to call once composited (null when there is none).
+    Function<void()> cancelCompositionForRenderingUpdate();
 
     bool isActive() const;
 
@@ -166,6 +172,8 @@ private:
         State state WTF_GUARDED_BY_LOCK(lock) { State::Idle };
         bool isRenderTimerActive WTF_GUARDED_BY_LOCK(lock) { false };
         bool isWaitingForTiles WTF_GUARDED_BY_LOCK(lock) { false };
+        bool repaintsInFull WTF_GUARDED_BY_LOCK(lock) { false };
+        bool rendersRenderingUpdateFirst WTF_GUARDED_BY_LOCK(lock) { false };
         OptionSet<WebCore::CompositionReason> reasons WTF_GUARDED_BY_LOCK(lock);
         Function<void()> didCompositeRenderingUpdateFunction WTF_GUARDED_BY_LOCK(lock);
     } m_state;

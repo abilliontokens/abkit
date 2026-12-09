@@ -221,18 +221,43 @@ void ThreadedCompositor::suspend()
     stopRenderTimer();
 }
 
-void ThreadedCompositor::resume()
+void ThreadedCompositor::resume(FirstFrame firstFrame)
 {
     ASSERT(RunLoop::isMain());
     m_surface->visibilityDidChange(true);
 
     ASSERT(m_suspendedCount > 0);
+    Locker locker { m_state.lock };
+    if (firstFrame == FirstFrame::OfRenderingUpdate)
+        m_state.rendersRenderingUpdateFirst = true;
     if (--m_suspendedCount > 0)
         return;
 
-    Locker locker { m_state.lock };
+    // The damage does not say all that changed while suspended (layers flushed and released without a frame):
+    // the next frame repaints in full.
+    m_state.repaintsInFull = true;
     if (m_state.state == State::Scheduled && !isOnlyRenderingUpdatePendingAndWaitingForTiles())
         startRenderTimer();
+}
+
+Function<void()> ThreadedCompositor::cancelCompositionForRenderingUpdate()
+{
+    ASSERT(RunLoop::isMain());
+    ASSERT(m_suspendedCount > 0);
+    Locker locker { m_state.lock };
+    // Not requested, or rendered already: its function is called once the main run loop gets to it.
+    if (!m_state.reasons.contains(CompositionReason::RenderingUpdate))
+        return nullptr;
+
+    m_state.reasons.remove(CompositionReason::RenderingUpdate);
+    m_state.isWaitingForTiles = false;
+    if (m_state.reasons.isEmpty()) {
+        if (m_state.state == State::Scheduled)
+            m_state.state = State::Idle;
+        else if (m_state.state == State::ScheduledWhileInProgress)
+            m_state.state = State::InProgress;
+    }
+    return std::exchange(m_state.didCompositeRenderingUpdateFunction, nullptr);
 }
 
 bool ThreadedCompositor::isActive() const
@@ -480,7 +505,19 @@ void ThreadedCompositor::renderLayerTree()
             return;
 
         m_state.isRenderTimerActive = false;
+        // Nothing but a rendering update's composition, once its tiles are painted, may be the first frame: the
+        // timer starts again when it is requested and when its tiles are done.
+        if (m_state.rendersRenderingUpdateFirst) {
+            if (!m_state.reasons.contains(CompositionReason::RenderingUpdate) || m_state.isWaitingForTiles)
+                return;
+            m_state.rendersRenderingUpdateFirst = false;
+        }
+
         reasons = std::exchange(m_state.reasons, { });
+#if ENABLE(DAMAGE_TRACKING)
+        if (std::exchange(m_state.repaintsInFull, false))
+            m_surface->discardDamage();
+#endif
         if (reasons.contains(CompositionReason::RenderingUpdate)) {
             if (m_state.isWaitingForTiles) {
                 reasons.remove(CompositionReason::RenderingUpdate);

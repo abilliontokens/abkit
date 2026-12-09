@@ -651,6 +651,20 @@ void registerWebKitGStreamerElements()
                 if (GRefPtr factory = adoptGRef(gst_element_factory_find(elementName)))
                     gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE_CAST(factory.get()), GST_RANK_NONE);
             }
+#if OS(DARWIN)
+            // The Darwin web process is not sandboxed, so HLS plays through hlsdemux2, which fetches
+            // playlists and fragments on its own download thread. The legacy hlsdemux refreshes a
+            // live playlist through webkitwebsrc, whose requests run on the main thread, while it
+            // holds its manifest lock; a main-thread duration or position query that reaches the
+            // demuxer then deadlocks the web process (seen on healthline.com's JW Player video).
+            if (hlsSupport != "0"_s) {
+                if (GRefPtr hlsdemux2 = adoptGRef(gst_element_factory_find("hlsdemux2"))) {
+                    gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE_CAST(hlsdemux2.get()), GST_RANK_PRIMARY + 1);
+                    if (GRefPtr hlsdemux = adoptGRef(gst_element_factory_find("hlsdemux")))
+                        gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE_CAST(hlsdemux.get()), GST_RANK_NONE);
+                }
+            }
+#endif
         }
 
         // Make sure isofmp4mux is auto-plugged in transcodebin pipelines.

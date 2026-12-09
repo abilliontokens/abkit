@@ -152,6 +152,8 @@ public:
     void setFrameDamageRectangleThreshold(unsigned threshold) { m_damageTracker.setRectangleThreshold(threshold); }
     const std::optional<WebCore::Damage>& frameDamage() const LIFETIME_BOUND { return m_damageTracker.frameDamage(); }
     const std::optional<WebCore::Damage>& renderTargetDamage();
+    // Every target repaints in full the next time it is drawn into.
+    void discardDamage() { m_damageTracker.reset(); }
 #endif
 
     void didCreateCompositingRunLoop(WTF::RunLoop&);

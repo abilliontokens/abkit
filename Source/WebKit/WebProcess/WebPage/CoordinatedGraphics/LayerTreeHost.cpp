@@ -161,8 +161,8 @@ void LayerTreeHost::scheduleRenderingUpdateRunLoopObserver()
 bool LayerTreeHost::canUpdateRendering() const
 {
     // While composition is suppressed no frame is going to be composited, so rendering updates must not
-    // wait for one. A frame requested before the suppression started stays parked in the suspended
-    // compositor, with m_isWaitingForRenderer set, until the suppression ends.
+    // wait for one. A frame rendered just before the suppression started keeps m_isWaitingForRenderer set
+    // until the main run loop hears it was composited.
     return !m_isWaitingForRenderer || m_isCompositionSuppressed;
 }
 
@@ -372,18 +372,28 @@ void LayerTreeHost::setCompositionSuppressed(bool suppressed)
             semaphore.wait();
         }
 
-        // This forced repaint was waiting for the frame in flight, which may now be parked.
+        // A composition requested for the last rendering update and not rendered yet is dropped, as if rendered:
+        // rendered when the suppression ends, it would show the layers as they are then, with nothing painted
+        // since the suppression began. The rendering update that ends the suppression renders the frame instead.
+        if (auto didComposite = m_compositor->cancelCompositionForRenderingUpdate())
+            didComposite();
+
+        // This forced repaint was waiting for the frame in flight.
         if (m_pendingForceRepaint)
             updateRenderingWithForcedRepaint();
     } else {
-        m_compositor->resume();
+        // The first frame is the next rendering update's, which paints what the suppression deferred: one
+        // the compositor rendered before it (for an animation, a video frame or a scroll) would show the
+        // layers without it.
+        m_compositor->resume(ThreadedCompositor::FirstFrame::OfRenderingUpdate);
 
         // Nothing was painted or composited while suppressed, so a frame is owed even if the page is static.
         m_compositionRequired = true;
     }
 
     // When the suppression starts this runs the update that was waiting for the frame in flight. When it
-    // ends this either updates right away or, if that frame is still pending, right after it.
+    // ends this either updates right away or, if a frame rendered before the suppression has not been
+    // reported composited yet, right after it.
     scheduleRenderingUpdate();
 }
 

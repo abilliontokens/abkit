@@ -3468,6 +3468,8 @@ private:
 
 
     OptionSet<LayerTreeFreezeReason> m_layerTreeFreezeReasons;
+    // Whether the page transition under way keeps the frame shown before it (see didStartPageTransition()).
+    bool m_pageTransitionHoldsFrame { true };
     bool m_isSuspended { false };
     bool m_needsFontAttributes { false };
     bool m_needsFixedContainerEdgesUpdate { true };
