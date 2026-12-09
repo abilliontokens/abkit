@@ -35,29 +35,77 @@
 namespace AgentHost {
 
 // Images of the page. A block renders no frames (CompositionSuppressed): a
-// capture lifts that, takes a frame, and puts it back. Which frame: ending
-// the suppression makes the engine render one, but it may first render a
-// composition that was left waiting when the suppression began, of what the
-// page's layers held then. So the capture lets two animation frames pass
-// after the suppression ended, which takes a rendering update of the page as
-// it is now and the frame made of it (the page's next update waits for that
-// frame to be shown), and takes the last frame it got by then. The frame is
-// rendered at the capture's scale, the view taking it for that moment (a page
-// shown small renders few pixels; scaling its frame up would blur the image),
-// as near as the engine renders (`frameScale`). The whole document is such a
-// frame with the view at the document's size for that moment too (layout that
-// depends on the viewport's height sees the taller one). The still is
-// cropped, scaled the rest of the way and encoded off the main loop.
+// capture lifts that, takes a frame, and puts it back. Lifting it, the engine
+// renders nothing until the page's next rendering update has painted what the
+// suppression left unpainted, and the frame of that update is the first it
+// renders: the page as it is when the capture began, which the capture takes.
+// The frame is rendered at the capture's scale, the view taking it for that
+// moment (a page shown small renders few pixels; scaling its frame up would
+// blur the image), as near as the engine renders (`frameScale`). The whole
+// document is such a frame with the view at the document's size for that
+// moment too (layout that depends on the viewport's height sees the taller
+// one). The view takes the capture's size and scale while the page renders
+// nothing, and the page takes them (two animation frames) before the
+// suppression is lifted, so that the first frame is of them. A presented page
+// renders already: its last frame is the capture's when it is of the
+// capture's size and scale; else the page stops rendering for the capture and
+// renders its frame as one not presented does. The still is cropped, scaled
+// the rest of the way and encoded off the main loop.
 
-// How long a capture waits for the page to settle, and then for its frame.
+// How long a capture waits for the page to settle (to measure itself, to take the view's size), and then for its frame.
 static constexpr unsigned settlePatience = 500;
 static constexpr unsigned framePatience = 3000;
 // The engine renders at most this many pixels a side.
 static constexpr double maxFrameSide = 16384;
 static const char settleScript[] = "await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));";
 // The page's document size (CSS px), as `width,height`.
-static const char extentScript[] = "const d = document.documentElement, b = document.body; "
-    "return [Math.max(d ? d.scrollWidth : 0, b ? b.scrollWidth : 0, innerWidth), Math.max(d ? d.scrollHeight : 0, b ? b.scrollHeight : 0, innerHeight)].join();";
+static const char extentScript[] = R"JS(
+const d = document.documentElement, b = document.body;
+const width = Math.max(d?.scrollWidth ?? 0, b?.scrollWidth ?? 0, innerWidth);
+const height = Math.max(d?.scrollHeight ?? 0, b?.scrollHeight ?? 0, innerHeight);
+)JS";
+
+// Keep the nodes themselves in the isolated world so a resize cannot invalidate a selector or
+// point it at a different scroller. A newly navigated document has no saved positions.
+static const char saveScrollScript[] = R"JS(
+const roots = [document];
+const windows = [], scrollers = [];
+for (const root of roots) {
+    if (root.defaultView)
+        windows.push([root, root.defaultView.scrollX, root.defaultView.scrollY]);
+    const doc = root.ownerDocument ?? root;
+    const viewport = doc.scrollingElement;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let element; (element = walker.nextNode());) {
+        const shadow = element.shadowRoot, child = element.contentDocument;
+        if (shadow)
+            roots.push(shadow);
+        if (child)
+            roots.push(child);
+        if (element === viewport)
+            continue;
+        const x = element.scrollLeft, y = element.scrollTop;
+        if (x || y || element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight)
+            scrollers.push([element, x, y]);
+    }
+}
+globalThis.__abHostCaptureScroll = { windows, scrollers };
+)JS";
+
+static const char restoreScrollScript[] = R"JS(
+if (saved && saved === globalThis.__abHostCaptureScroll) {
+    delete globalThis.__abHostCaptureScroll;
+    for (const [doc, x, y] of saved.windows) {
+        const view = doc.defaultView;
+        if (view && (view.scrollX !== x || view.scrollY !== y))
+            view.scrollTo({ left: x, top: y, behavior: "instant" });
+    }
+    for (const [element, x, y] of saved.scrollers) {
+        if (element.isConnected && (element.scrollLeft !== x || element.scrollTop !== y))
+            element.scrollTo({ left: x, top: y, behavior: "instant" });
+    }
+}
+)JS";
 
 // The scale (px per CSS px) a capture at `scale` renders its frame of a `width` x `height` CSS px view at: `scale`
 // within the block's scales, lowered to fit `maxFrameSide` while that stays within them.
@@ -78,10 +126,9 @@ struct Block::CaptureRequest {
     unsigned viewWidth { 0 };
     unsigned viewHeight { 0 };
     double frameScale { 1 };
-    // The last frame of that size rendered since the suppression ended, and whether the page has settled since.
-    std::optional<Still> latest;
-    bool settled { false };
     guint timer { 0 };
+    bool restoreScroll { false };
+    bool finishing { false };
 };
 
 void Block::capture(const Json& operation, const Reply& reply)
@@ -171,8 +218,14 @@ void Block::startNextCapture()
         grabStill(request);
         return;
     }
-    // The document's size, as its page measures it once it has laid out.
-    run(std::string(settleScript) + extentScript, "[]", World::Isolated, [weakThis = weak_from_this(), request](std::optional<std::string>&& result, GError* error) {
+    // Measure the document once it has laid out. Save its scroll state in the same round trip,
+    // but only when the view will grow and the document can fit in a frame.
+    auto measure = std::string(settleScript) + extentScript
+        + "delete globalThis.__abHostCaptureScroll;"
+        + "if ((width > " + std::to_string(request->viewWidth) + " || height > " + std::to_string(request->viewHeight)
+        + ") && Math.max(width, height) <= " + std::to_string(maxFrameSide / minScale) + ") {"
+        + saveScrollScript + "} return [width, height].join();";
+    run(measure, "[]", World::Isolated, [weakThis = weak_from_this(), request](std::optional<std::string>&& result, GError* error) {
         auto block = weakThis.lock();
         if (!block || block->m_closed || block->m_capture != request)
             return;
@@ -198,56 +251,69 @@ void Block::startNextCapture()
 
 void Block::grabStill(const std::shared_ptr<CaptureRequest>& request)
 {
-    m_frameWaiter = [this, request](WPEBuffer* buffer) {
-        int width = wpe_buffer_get_width(buffer);
-        int height = wpe_buffer_get_height(buffer);
-        // A frame of another size is of the view before it took the size and scale the capture gave it.
-        if (std::abs(width - request->viewWidth * request->frameScale) > 1 || std::abs(height - request->viewHeight * request->frameScale) > 1)
-            return;
-        GError* error = nullptr;
-        // The bytes stay the buffer's.
-        auto* bytes = wpe_buffer_import_to_pixels(buffer, &error);
-        if (!bytes) {
-            auto message = "capture: " + takeError(error, "the frame has no pixels");
-            finishCapture(request, std::nullopt, message.c_str());
-            return;
-        }
-        gsize size = 0;
-        auto* data = static_cast<const uint8_t*>(g_bytes_get_data(bytes, &size));
-        Still still;
-        still.width = static_cast<unsigned>(width);
-        still.height = static_cast<unsigned>(height);
-        still.stride = height > 0 ? size / static_cast<size_t>(height) : 0;
-        still.scale = static_cast<double>(width) / request->viewWidth;
-        if (still.stride < static_cast<size_t>(width) * 4) {
-            finishCapture(request, std::nullopt, "capture: the frame's pixels are not 32 bits each");
-            return;
-        }
-        still.pixels.assign(data, data + size);
-        if (request->settled)
-            finishCapture(request, std::move(still), nullptr);
-        else
-            request->latest = std::move(still);
-    };
-    updateCompositionSuppressed();
     bool rescaled = wpe_view_get_scale(m_wpeView) != request->frameScale;
-    if (rescaled)
-        setViewScale(m_wpeView, request->frameScale);
-    if (request->viewWidth != m_width || request->viewHeight != m_height)
-        resizeView(m_wpeView, static_cast<int>(request->viewWidth), static_cast<int>(request->viewHeight));
+    bool resized = wpe_view_get_width(m_wpeView) != static_cast<int>(request->viewWidth) || wpe_view_get_height(m_wpeView) != static_cast<int>(request->viewHeight);
     // A presented page renders only when it changes: what it shows now is its last frame, which the client still
     // holds (so it is not drawn into).
-    else if (!rescaled && m_presentation && m_presentation->latest)
-        m_frameWaiter(m_presentation->latest.get());
-    // A page held by a dialog does not settle: the capture then takes what was rendered, or the next frame.
-    runPatiently(settleScript, settlePatience, [weakThis = weak_from_this(), request] {
+    if (!rescaled && !resized && m_presentation && m_presentation->latest && takeStill(request, m_presentation->latest.get()))
+        return;
+    // One that is not presented renders nothing already.
+    if (m_presentation)
+        updateCompositionSuppressed();
+    if (rescaled)
+        setViewScale(m_wpeView, request->frameScale);
+    if (resized) {
+        request->restoreScroll = request->full;
+        resizeView(m_wpeView, static_cast<int>(request->viewWidth), static_cast<int>(request->viewHeight));
+    }
+    auto render = [weakThis = weak_from_this(), request] {
         auto block = weakThis.lock();
-        if (!block || block->m_closed || block->m_capture != request)
+        if (!block || block->m_closed || block->m_capture != request || request->finishing)
             return;
-        request->settled = true;
-        if (auto still = std::exchange(request->latest, std::nullopt))
-            block->finishCapture(request, std::move(still), nullptr);
-    });
+        block->m_captureRenders = true;
+        block->m_frameWaiter = [block = block.get(), request](WPEBuffer* buffer) {
+            block->takeStill(request, buffer);
+        };
+        block->updateCompositionSuppressed();
+    };
+    // The page takes the view's size and scale (and a presented one stops rendering) before it renders the frame. A
+    // page held by a dialog does not settle: it renders when it can.
+    if (rescaled || resized || m_presentation)
+        runPatiently(settleScript, settlePatience, std::move(render));
+    else
+        render();
+}
+
+bool Block::takeStill(const std::shared_ptr<CaptureRequest>& request, WPEBuffer* buffer)
+{
+    int width = wpe_buffer_get_width(buffer);
+    int height = wpe_buffer_get_height(buffer);
+    // A frame of another size is of the view before it took the size and scale the capture gave it.
+    if (std::abs(width - request->viewWidth * request->frameScale) > 1 || std::abs(height - request->viewHeight * request->frameScale) > 1)
+        return false;
+    GError* error = nullptr;
+    // The bytes stay the buffer's.
+    auto* bytes = wpe_buffer_import_to_pixels(buffer, &error);
+    if (!bytes) {
+        auto message = "capture: " + takeError(error, "the frame has no pixels");
+        finishCapture(request, std::nullopt, message.c_str());
+        return true;
+    }
+    gsize size = 0;
+    auto* data = static_cast<const uint8_t*>(g_bytes_get_data(bytes, &size));
+    Still still;
+    still.width = static_cast<unsigned>(width);
+    still.height = static_cast<unsigned>(height);
+    still.stride = height > 0 ? size / static_cast<size_t>(height) : 0;
+    // The buffer dimensions may be rounded; the compositor's scale maps CSS coordinates on both axes.
+    still.scale = request->frameScale;
+    if (still.stride < static_cast<size_t>(width) * 4) {
+        finishCapture(request, std::nullopt, "capture: the frame's pixels are not 32 bits each");
+        return true;
+    }
+    still.pixels.assign(data, data + size);
+    finishCapture(request, std::move(still), nullptr);
+    return true;
 }
 
 void Block::releaseFailedCapture()
@@ -274,53 +340,93 @@ bool Block::frameRendered(WPEBuffer* buffer)
 
 void Block::finishCapture(const std::shared_ptr<CaptureRequest>& request, std::optional<Still>&& still, const char* error)
 {
-    if (m_capture != request)
+    if (m_capture != request || request->finishing)
         return;
+    request->finishing = true;
     // `error` may be the waiter's own, which goes with it: keep the text.
     std::optional<std::string> message;
     if (error)
         message = error;
-    m_capture = nullptr;
+    m_captureRenders = false;
     m_frameWaiter = nullptr;
     cancelCaptureTimer(*request);
-    updateCompositionSuppressed();
+    if (request->restoreScroll)
+        updateCompositionSuppressed();
     // Back to the block's scale and size, which `viewport` may have changed meanwhile.
-    setViewScale(m_wpeView, m_scale);
-    if (wpe_view_get_width(m_wpeView) != static_cast<int>(m_width) || wpe_view_get_height(m_wpeView) != static_cast<int>(m_height))
-        resizeView(m_wpeView, static_cast<int>(m_width), static_cast<int>(m_height));
+    auto resetView = [](Block& block) {
+        if (wpe_view_get_scale(block.m_wpeView) != block.m_scale)
+            setViewScale(block.m_wpeView, block.m_scale);
+        if (wpe_view_get_width(block.m_wpeView) != static_cast<int>(block.m_width) || wpe_view_get_height(block.m_wpeView) != static_cast<int>(block.m_height))
+            resizeView(block.m_wpeView, static_cast<int>(block.m_width), static_cast<int>(block.m_height));
+    };
+    resetView(*this);
 
-    auto reply = request->reply;
-    if (message || !still)
-        reply->failed(message.value_or("capture: the page drew no frame"));
-    else {
-        Area area = request->rect && !request->full ? *request->rect : Area { 0, 0, still->width / still->scale, still->height / still->scale };
-        double width = std::round(area.width * request->scale);
-        double height = std::round(area.height * request->scale);
-        if (!(width >= 1 && height >= 1 && width * height <= maxImagePixels)) {
-            GChars text(g_strdup_printf("capture: a %.0f×%.0f px image is out of range", width, height));
-            reply->failed(text.get());
-        } else {
-            std::thread([reply, area, width = static_cast<unsigned>(width), height = static_cast<unsigned>(height), format = request->format, quality = request->quality, still = std::move(*still)]() mutable {
-                std::vector<uint8_t> encoded;
-                std::string error;
-                std::string answer;
-                if (encodeImage(still, area, width, height, format, quality, encoded, error)) {
-                    GChars base64(g_base64_encode(encoded.data(), encoded.size()));
-                    answer.reserve(strlen(base64.get()) + 96);
-                    answer.append("{\"data\":\"").append(base64.get()).append("\",\"mime\":\"").append(format == ImageFormat::JPEG ? "image/jpeg" : "image/png");
-                    answer.append("\",\"width\":").append(std::to_string(width)).append(",\"height\":").append(std::to_string(height)).append("}");
-                }
-                // The answer is given, and let go of, on the main loop.
-                runOnMainLoop([reply = std::move(reply), answer = std::move(answer), error = std::move(error)] {
-                    if (answer.empty())
-                        reply->failed(error);
-                    else
-                        reply->ok(answer);
-                });
-            }).detach();
+    auto complete = [weakThis = weak_from_this(), request, still = std::move(still), message = std::move(message), resetView](const char* restoreError) mutable {
+        auto block = weakThis.lock();
+        if (!block || block->m_capture != request)
+            return;
+        cancelCaptureTimer(*request);
+        block->m_capture = nullptr;
+        if (request->restoreScroll)
+            resetView(*block); // Apply any `viewport` changes made while restoration was pending.
+        block->updateCompositionSuppressed();
+
+        auto reply = request->reply;
+        if (message)
+            reply->failed(*message);
+        else if (restoreError)
+            reply->failed(restoreError);
+        else if (!still)
+            reply->failed("capture: the page drew no frame");
+        else {
+            Area area = request->rect ? *request->rect : Area { 0, 0, static_cast<double>(request->viewWidth), static_cast<double>(request->viewHeight) };
+            double width = std::round(area.width * request->scale);
+            double height = std::round(area.height * request->scale);
+            if (!(width >= 1 && height >= 1 && width * height <= maxImagePixels)) {
+                GChars text(g_strdup_printf("capture: a %.0f×%.0f px image is out of range", width, height));
+                reply->failed(text.get());
+            } else {
+                std::thread([reply, area, width = static_cast<unsigned>(width), height = static_cast<unsigned>(height), format = request->format, quality = request->quality, still = std::move(*still)]() mutable {
+                    std::vector<uint8_t> encoded;
+                    std::string error;
+                    std::string answer;
+                    if (encodeImage(still, area, width, height, format, quality, encoded, error)) {
+                        GChars base64(g_base64_encode(encoded.data(), encoded.size()));
+                        answer.reserve(strlen(base64.get()) + 96);
+                        answer.append("{\"data\":\"").append(base64.get()).append("\",\"mime\":\"").append(format == ImageFormat::JPEG ? "image/jpeg" : "image/png");
+                        answer.append("\",\"width\":").append(std::to_string(width)).append(",\"height\":").append(std::to_string(height)).append("}");
+                    }
+                    // The answer is given, and let go of, on the main loop.
+                    runOnMainLoop([reply = std::move(reply), answer = std::move(answer), error = std::move(error)] {
+                        if (answer.empty())
+                            reply->failed(error);
+                        else
+                            reply->ok(answer);
+                    });
+                }).detach();
+            }
         }
+        block->startNextCapture();
+    };
+
+    if (!request->restoreScroll) {
+        complete(nullptr);
+        return;
     }
-    startNextCapture();
+    // A restoration can be held by a dialog, just like the capture. Never return a successful
+    // image without its restoration; keep the next capture queued until this one finishes.
+    auto callback = std::make_shared<std::function<void(const char*)>>(std::move(complete));
+    auto whenRestored = [callback](const char* error) {
+        if (auto complete = std::exchange(*callback, { }))
+            complete(error);
+    };
+    request->timer = runAfter(settlePatience, [request, whenRestored] {
+        request->timer = 0;
+        whenRestored("capture: the page did not restore its scroll position");
+    });
+    run(std::string("const saved = globalThis.__abHostCaptureScroll;") + settleScript + restoreScrollScript, "[]", World::Isolated, [whenRestored](std::optional<std::string>&&, GError* error) {
+        whenRestored(error ? error->message : nullptr);
+    });
 }
 
 } // namespace AgentHost

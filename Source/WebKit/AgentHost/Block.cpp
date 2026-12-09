@@ -41,6 +41,24 @@ const char isolatedWorldName[] = "ABHost";
 static constexpr unsigned unresponsivePatience = 3000;
 static constexpr unsigned pingInterval = 1000;
 
+static constexpr char resourceMethodKey[] = "abhost-resource-method";
+
+static void rememberResourceMethod(WebKitWebResource* resource, WebKitURIRequest* request)
+{
+    g_object_set_data_full(G_OBJECT(resource), resourceMethodKey, g_strdup(webkit_uri_request_get_http_method(request)), g_free);
+}
+
+static std::string reloadRequestMethod(WebKitWebView* view, const std::string& address)
+{
+    auto* resource = webkit_web_view_get_main_resource(view);
+    if (!resource)
+        return { };
+    const char* resourceURL = webkit_web_resource_get_uri(resource);
+    if (!resourceURL || resourceURL != address)
+        return { };
+    return stringOrEmpty(static_cast<const char*>(g_object_get_data(G_OBJECT(resource), resourceMethodKey)));
+}
+
 Block::Block(Host& host, uint64_t identifier, unsigned width, unsigned height, double scale, GRef<WebKitNetworkSession>&& session)
     : m_host(host)
     , m_identifier(identifier)
@@ -387,6 +405,7 @@ bool Block::handle(const std::string& name, const Json& operation, const Reply& 
         { "downloads", &Block::setDownloads },
         { "files", &Block::setFiles },
         { "dom", &Block::query },
+        { "resource", &Block::mainResource },
         { "identity", &Block::setIdentity },
         { "present", &Block::present },
         { "focus", &Block::setFocus },
@@ -565,7 +584,14 @@ void Block::connectSignals()
     g_signal_connect(view, "user-message-received", G_CALLBACK(+[](WebKitWebView*, WebKitUserMessage* message, gpointer block) -> gboolean {
         return static_cast<Block*>(block)->userMessageReceived(message);
     }), this);
-    g_signal_connect(view, "resource-load-started", G_CALLBACK(+[](WebKitWebView*, WebKitWebResource* resource, WebKitURIRequest* request, gpointer block) {
+    g_signal_connect(view, "resource-load-started", G_CALLBACK(+[](WebKitWebView* view, WebKitWebResource* resource, WebKitURIRequest* request, gpointer block) {
+        if (resource == webkit_web_view_get_main_resource(view)) {
+            rememberResourceMethod(resource, request);
+            // A redirect may preserve the original method or replace it with GET.
+            g_signal_connect(resource, "sent-request", G_CALLBACK(+[](WebKitWebResource* resource, WebKitURIRequest* request, WebKitURIResponse*, gpointer) {
+                rememberResourceMethod(resource, request);
+            }), nullptr);
+        }
         static_cast<Block*>(block)->resourceLoadStarted(resource, request);
     }), this);
     g_signal_connect(webkit_web_view_get_back_forward_list(view), "changed", G_CALLBACK(+[](WebKitBackForwardList*, WebKitBackForwardListItem*, gpointer, gpointer block) {
@@ -610,6 +636,7 @@ void Block::loadChanged(WebKitLoadEvent loadEvent)
     switch (loadEvent) {
     case WEBKIT_LOAD_STARTED:
         m_loadFailed = false;
+        m_provisionalLoad = true;
         // The page took the navigation up.
         m_pendingNavigation = nullptr;
         // The engine loads its error page for the address that failed: that is no page of the site's.
@@ -620,6 +647,7 @@ void Block::loadChanged(WebKitLoadEvent loadEvent)
     case WEBKIT_LOAD_REDIRECTED:
         break;
     case WEBKIT_LOAD_COMMITTED: {
+        m_provisionalLoad = false;
         documentReplaced();
         // A document committed, so the page's process answers: a round trip still out may have gone to a process
         // the navigation swapped out, which never answers it.
@@ -633,6 +661,7 @@ void Block::loadChanged(WebKitLoadEvent loadEvent)
         break;
     }
     case WEBKIT_LOAD_FINISHED: {
+        m_provisionalLoad = false;
         bool errorPage = std::exchange(m_errorPageShown, false);
         bool failed = std::exchange(m_loadFailed, false);
         if (!errorPage && !failed) {
@@ -672,6 +701,7 @@ bool Block::loadFailed(const char* uri, GError* error)
 
 void Block::webProcessTerminated(WebKitWebProcessTerminationReason reason)
 {
+    m_provisionalLoad = false;
     if (reason == WEBKIT_WEB_PROCESS_TERMINATED_BY_API)
         return;
     stopWatchingResponsiveness();
@@ -744,9 +774,10 @@ void Block::navigate(const Json& operation, const Reply& reply)
     // A page already showing the address is reloaded. (While a load is under way, the view's address is that load's.)
     const char* current = webkit_web_view_get_uri(m_view.get());
     bool reload = current && *address == current && !webkit_web_view_is_loading(m_view.get());
-    startNavigation([this, reload, address = *address] {
+    auto method = reload ? reloadRequestMethod(m_view.get(), *address) : std::string();
+    startNavigation([this, reload, address = std::move(*address), method = std::move(method)](NavigationRecovery recovery) {
         if (reload)
-            webkit_web_view_reload(m_view.get());
+            reloadPage(address, method, recovery);
         else
             webkit_web_view_load_uri(m_view.get(), address.c_str());
     });
@@ -757,18 +788,51 @@ void Block::moveInHistory(const Json& operation, const Reply& reply)
 {
     auto go = operation.stringMember("go").value_or("");
     if (go == "back")
-        startNavigation([this] { webkit_web_view_go_back(m_view.get()); });
+        startNavigation([this](NavigationRecovery) { webkit_web_view_go_back(m_view.get()); });
     else if (go == "forward")
-        startNavigation([this] { webkit_web_view_go_forward(m_view.get()); });
-    else if (go == "reload")
-        startNavigation([this] { webkit_web_view_reload(m_view.get()); });
-    else if (go == "stop")
+        startNavigation([this](NavigationRecovery) { webkit_web_view_go_forward(m_view.get()); });
+    else if (go == "reload") {
+        auto address = url();
+        auto method = reloadRequestMethod(m_view.get(), address);
+        startNavigation([this, address = std::move(address), method = std::move(method)](NavigationRecovery recovery) { reloadPage(address, method, recovery); });
+    } else if (go == "stop")
         webkit_web_view_stop_loading(m_view.get());
     else {
         reply->invalid("nav: `go` is back, forward, reload or stop");
         return;
     }
     reply->ok();
+}
+
+void Block::reloadPage(const std::string& address, const std::string& method, NavigationRecovery recovery)
+{
+    auto* view = m_view.get();
+    if (recovery == NavigationRecovery::None) {
+        webkit_web_view_reload(view);
+        return;
+    }
+    // After termination, WebKit reloads the current history item. Never use it for an interrupted
+    // provisional load, even if the URLs match. Also guard against an API request whose URL was
+    // published before the load started.
+    if (recovery == NavigationRecovery::History) {
+        auto* item = webkit_back_forward_list_get_current_item(webkit_web_view_get_back_forward_list(view));
+        const char* current = item ? webkit_back_forward_list_item_get_uri(item) : nullptr;
+        if (current && address == current) {
+            webkit_web_view_reload(view);
+            return;
+        }
+    }
+    // The provisional request was lost with the process. Its URL is enough to retry only a GET.
+    if (method == "GET")
+        webkit_web_view_load_uri(view, address.c_str());
+    else {
+        m_error = method.empty() ? "Cannot recover the provisional navigation: its request method is unknown"
+                                 : "Cannot recover the provisional navigation: its " + method + " request cannot be retried by URL";
+        auto event = eventOfType("failed");
+        event.setString("url", address);
+        event.setString("message", *m_error);
+        record(std::move(event));
+    }
 }
 
 void Block::setViewport(const Json& operation, const Reply& reply)
@@ -894,10 +958,8 @@ void Block::pingOverdue()
     }
     failPageCalls(false);
     // A navigation the page never took up starts again in a new web process.
-    if (auto navigate = std::exchange(m_pendingNavigation, nullptr)) {
-        endUnresponsiveProcess();
-        navigate();
-    }
+    if (auto navigate = std::exchange(m_pendingNavigation, nullptr))
+        navigate(endUnresponsiveProcess());
 }
 
 void Block::pingAnswered(uint64_t generation)
@@ -957,24 +1019,23 @@ void Block::failPageCalls(bool all, const char* ending)
     releaseFailedCapture();
 }
 
-void Block::startNavigation(std::function<void()>&& navigate)
+void Block::startNavigation(std::function<void(NavigationRecovery)>&& navigate)
 {
     // The client's navigation is no error page the engine loads for the last failure, even to the same address.
     m_errorPage = std::nullopt;
     // A page that answers nothing would not take the navigation up either: it goes to a new web process.
     if (unresponsive()) {
-        endUnresponsiveProcess();
-        navigate();
+        navigate(endUnresponsiveProcess());
         return;
     }
-    navigate();
+    navigate(NavigationRecovery::None);
     // Should the page turn out not to answer before it took the navigation up, the navigation starts again then.
     m_pendingNavigation = std::move(navigate);
     m_pendingNavigationAfter = m_pingGeneration;
     ping();
 }
 
-void Block::endUnresponsiveProcess()
+Block::NavigationRecovery Block::endUnresponsiveProcess()
 {
     g_warning("block %" G_GUINT64_FORMAT ": ending the unresponsive page's web process", m_identifier);
     // Every evaluation, DOM read and capture is a page call: they fail here, and what the gone process would
@@ -984,8 +1045,10 @@ void Block::endUnresponsiveProcess()
     m_frameCalls.clear();
     m_evaluations.clear();
     stopWatchingResponsiveness();
-    // The engine reports the termination it was asked for as no crash (webProcessTerminated()).
+    // Termination clears the load state, so remember whether the interrupted load had committed first.
+    auto recovery = m_provisionalLoad ? NavigationRecovery::Provisional : NavigationRecovery::History;
     webkit_web_view_terminate_web_process(m_view.get());
+    return recovery;
 }
 
 void Block::stopWatchingResponsiveness()

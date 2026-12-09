@@ -405,6 +405,59 @@ void Block::deleteCookie(const Json& operation, const Reply& reply)
     });
 }
 
+void Block::mainResource(const Json& operation, const Reply& reply)
+{
+    if (!admitPageCall(operation, reply))
+        return;
+    auto* resource = webkit_web_view_get_main_resource(m_view.get());
+    if (m_provisionalLoad || (resource && findResource(resource))) {
+        reply->failed("resource: the main resource is still loading");
+        return;
+    }
+    auto* response = resource ? webkit_web_resource_get_response(resource) : nullptr;
+    if (!response) {
+        reply->ok();
+        return;
+    }
+
+    // Bound the protocol reply, including the expansion from base64.
+    constexpr gsize maximumBytes = 64 * 1024 * 1024;
+    if (webkit_uri_response_get_content_length(response) > maximumBytes) {
+        reply->failed("resource: the page exceeds the 64 MiB limit");
+        return;
+    }
+    reply->setUnansweredMessage("resource: the page went away");
+    webkit_web_resource_get_data(resource, nullptr, asyncReady, asyncData([weakThis = weak_from_this(), reply](GObject* object, GAsyncResult* result) {
+        auto block = weakThis.lock();
+        if (!block || block->m_closed || reply->answered())
+            return;
+        auto* resource = WEBKIT_WEB_RESOURCE(object);
+        // The engine reads the frame's current loader, not a snapshot held by the resource object.
+        if (block->m_provisionalLoad || resource != webkit_web_view_get_main_resource(block->m_view.get())) {
+            reply->failed("resource: the page navigated while reading its main resource");
+            return;
+        }
+        GError* error = nullptr;
+        gsize size = 0;
+        std::unique_ptr<guchar, GFreeDeleter> bytes(webkit_web_resource_get_data_finish(resource, result, &size, &error));
+        if (!bytes) {
+            g_clear_error(&error);
+            reply->ok();
+            return;
+        }
+        if (size > maximumBytes) {
+            reply->failed("resource: the page exceeds the 64 MiB limit");
+            return;
+        }
+
+        auto answer = Json::object();
+        GChars encoded(g_base64_encode(bytes.get(), size));
+        answer.setString("data", encoded.get());
+        answer.setString("mime", stringOrEmpty(webkit_uri_response_get_mime_type(webkit_web_resource_get_response(resource))));
+        reply->ok(answer.serialize());
+    }));
+}
+
 // Native DOM reads: the request goes to the engine as it came, less the two members that are the protocol's,
 // and the engine's reply is the answer as it is (an error reply too: the client reads it).
 void Block::query(const Json& operation, const Reply& reply)

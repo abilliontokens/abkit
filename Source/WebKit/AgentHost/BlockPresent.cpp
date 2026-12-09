@@ -267,7 +267,7 @@ void Block::cursorChanged(const char* name)
 
 void Block::updateCompositionSuppressed()
 {
-    setFeature("CompositionSuppressed", !m_presentation && !m_capture);
+    setFeature("CompositionSuppressed", m_capture ? !m_captureRenders : !m_presentation);
 #if defined(_WIN32)
     // A capture takes its frames as buffers: meanwhile the web process presents nothing into the window, which
     // keeps the last frame.

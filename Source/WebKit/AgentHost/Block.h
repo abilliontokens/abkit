@@ -172,10 +172,11 @@ private:
     std::string unresponsiveMessage(const std::string& operation, const char* ending = nullptr) const;
     // Fails the pending calls that asked to (all of them when `all`) with `unresponsive`.
     void failPageCalls(bool all, const char* ending = nullptr);
-    // Starts a navigation in a page that takes it up: one that is unresponsive has its web process ended first.
-    void startNavigation(std::function<void()>&&);
-    // Ends the unresponsive page's web process; every call into the page fails.
-    void endUnresponsiveProcess();
+    enum class NavigationRecovery { None, History, Provisional };
+    void startNavigation(std::function<void(NavigationRecovery)>&&);
+    void reloadPage(const std::string& address, const std::string& method, NavigationRecovery);
+    // Ends the unresponsive page's web process and fails its page calls. Returns the load state before termination.
+    NavigationRecovery endUnresponsiveProcess();
     void stopWatchingResponsiveness();
 
     // BlockSettings.cpp
@@ -233,6 +234,7 @@ private:
     void setCookie(const Json&, const Reply&);
     void deleteCookie(const Json&, const Reply&);
     void query(const Json&, const Reply&);
+    void mainResource(const Json&, const Reply&);
     bool scriptDialog(WebKitScriptDialog*);
     static void finishDialog(WebKitScriptDialog*, bool accept, const std::optional<std::string>& text);
     void releaseHeldDialog(bool accept, const std::optional<std::string>& text);
@@ -249,6 +251,8 @@ private:
     void capture(const Json&, const Reply&);
     void startNextCapture();
     void grabStill(const std::shared_ptr<CaptureRequest>&);
+    // Takes the frame as the capture's when it is of the capture's size, and says whether it did.
+    bool takeStill(const std::shared_ptr<CaptureRequest>&, WPEBuffer*);
     // Returns whether the frame's buffer is kept (presented).
     bool frameRendered(WPEBuffer*);
     void finishCapture(const std::shared_ptr<CaptureRequest>&, std::optional<Still>&&, const char* error);
@@ -285,8 +289,9 @@ private:
     bool presentFrame(WPEBuffer*);
     void presentedBuffersChanged(WPEBuffer** buffers, unsigned count);
     void cursorChanged(const char* name);
-    // Whether frames are to be rendered: while presented or capturing. On Windows also whether the view presents
-    // into the client's window: while presented into one and not capturing.
+    // Whether frames are to be rendered: while presented and not capturing, and while a capture renders its frame.
+    // On Windows also whether the view presents into the client's window: while presented into one and not
+    // capturing.
     void updateCompositionSuppressed();
 
     Host& m_host;
@@ -323,6 +328,7 @@ private:
     std::optional<std::pair<bool, bool>> m_reportedHistory;
 
     // Loads.
+    bool m_provisionalLoad { false };
     bool m_loadFailed { false };
     bool m_errorPageShown { false };
     std::optional<std::string> m_errorPage;
@@ -377,7 +383,7 @@ private:
     guint m_pingTimer { 0 };
     guint m_nextPing { 0 };
     bool m_unresponsive { false };
-    std::function<void()> m_pendingNavigation;
+    std::function<void(NavigationRecovery)> m_pendingNavigation;
     // The round trip a navigation came after: a later one's answer means the page took the navigation up.
     uint64_t m_pendingNavigationAfter { 0 };
 
@@ -388,6 +394,8 @@ private:
     // Captures, one at a time.
     std::deque<std::shared_ptr<CaptureRequest>> m_captures;
     std::shared_ptr<CaptureRequest> m_capture;
+    // Whether the capture under way has the page render its frame.
+    bool m_captureRenders { false };
     std::function<void(WPEBuffer*)> m_frameWaiter;
 
     // Presentation.

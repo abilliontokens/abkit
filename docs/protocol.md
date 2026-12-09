@@ -25,6 +25,8 @@ Tern's `agent` engine are two).
   of need: a block's first load starts in it at once instead of waiting about 70 ms (macOS) for a process to
   launch. Another is launched in its place when that load finishes or the next block opens. The spare belongs to
   the profile of the block that last opened or loaded (another profile's block replaces it with one of its own).
+- `ABHost --mcp` speaks MCP on the standard streams instead of frames ([mcp.md](mcp.md)). Its scripts drive
+  blocks with the ops below, handled in process.
 - The host exits with status 0 when standard input ends, after closing every block. It reads no environment
   variables and finds the engine through its rpath, and its web process extension in `extensions/` beside its
   own executable.
@@ -32,7 +34,7 @@ Tern's `agent` engine are two).
 ## Envelope
 
 - `{"hello":{}}` is answered
-  `{"welcome":{"ops":["browser","dom","console","network","responsive","contextMenu","live","inspect","present","preconnect"],"revision":1,"build":{"commit":"dfd39ac3e5f","date":"2026-11-20T08:10:00Z"}}}`.
+  `{"welcome":{"ops":["browser","dom","console","network","responsive","contextMenu","live","inspect","present","preconnect"],"revision":2,"build":{"commit":"dfd39ac3e5f","date":"2026-11-20T08:10:00Z"}}}`.
   `revision` is the protocol's revision: it goes up with each fix or change a client may need to rely on, so a
   client that needs one refuses an older host (one without `revision` is revision 0); a new capability is listed
   in `ops` instead. `build` names the host's build: `commit` is the source's commit (`-dirty` when it was built
@@ -40,6 +42,7 @@ Tern's `agent` engine are two).
   - 1: a navigation after a process swap no longer waits out the [responsiveness](#responsiveness) timeout, ends
     a working web process and reloads; a dropped navigation, or a page that opens a media file, no longer fails
     the page; `build` is reported.
+  - 2: `capture` with `full` honors a `rect` crop in document coordinates.
   `dom` says the `dom` op exists; `console` and `network` say those event families are reported; `responsive`
   says the host watches whether pages answer ([Responsiveness](#responsiveness)); `contextMenu` says blocks report
   the context menus their pages leave to the engine ([events.md](events.md)); `live` says `input` takes a user's
@@ -87,10 +90,11 @@ A block is one web view. Ids are positive integers, never reused in a process. E
 |---|---|---|
 | `dom` | a request of `webkit_web_view_run_interaction_query()` (`read`: `snapshot`, `resolve`, `query`, `wait`) | the engine's reply, verbatim, also when it is an `{"error":…}` reply |
 | `eval` | `function` (source), `args` (array), `world` (`page` or `isolated`), `frame` (a frame's name) | `{}` for `undefined`, else `{"value"}`; a throw, or a result that is not JSON, is kind `js` |
+| `resource` | | `{"data","mime"}`: the current page's loaded main resource, with `data` in base64; `{}` when its bytes are unavailable. Fails if the main resource is still loading or exceeds 64 MiB, or if the page navigates during the read. Does not send a new request. |
 | `scripts` | `scripts`: `[{"source","world","frames":"main"\|"all","at":"start"\|"end"}]`, replacing the list | `{}` |
 | `input` | `events`: steps `mouse` (`action` `move`\|`down`\|`up`, `x`, `y`, `button`, `clicks`, `mods`), `wheel` (`x`, `y`, `dx`, `dy`, `mods`; `precise: false` for a wheel notch outside any gesture, its `dx`/`dy` at 40 px a line; `stop: true` with no distance where a trackpad gesture and its momentum end), `key` (`action`, `key`, `code`, `mods`), `text` (`text`); `live` (boolean) | `{}` two frames after the last step. With `"live": true` (a user's input, forwarded by the client that shows the page) the steps go to the view at once, in order, with no round trips through the page between them, and `{}` comes once they went |
 | `edit` | `action`: `copy`, `cut`, `paste`, `selectAll`, `undo`, `redo` | `{}` |
-| `capture` | `format` (`png`, `jpeg`), `quality`, `scale` (image px per CSS px, default 1: the page renders the capture at it, whatever the block's own scale, as near as it renders (0.25..8, at most 16384 px a side) and the image is scaled the rest of the way), `rect` (`{x,y,width,height}`), `full` | `{"data","mime","width","height"}` |
+| `capture` | `format` (`png`, `jpeg`), `quality`, `scale` (image px per CSS px, default 1: the page renders the capture at it, whatever the block's own scale, as near as it renders (0.25..8, at most 16384 px a side) and the image is scaled the rest of the way), `full` (paint the entire document instead of the viewport; the page may receive scroll events as its scroll positions are restored), `rect` (optional crop `{x,y,width,height}` in document CSS px with `full`, or viewport CSS px otherwise) | `{"data","mime","width","height"}`: the page as it is when the capture begins, fully painted, also while it navigates (the page it leaves until the new one commits, then the new one as far as it has loaded) |
 | `dialogs` | `policy`: `default` (alerts and beforeunload accepted, confirm and prompt held), `accept`, `dismiss` | `{}` |
 | `dialog` | `accept`, `text` | `{}`; `failed` when no dialog is held |
 | `files` | `paths` (array, or `null`) | `{}`; answers a held chooser or presets the next one |
@@ -109,12 +113,12 @@ A block is one web view. Ids are positive integers, never reused in a process. E
 
 ## Responsiveness
 
-A script that keeps a page's web process busy holds up every call into the page (`dom`, `eval`, `capture`): the
+A script that keeps a page's web process busy holds up every call into the page (`dom`, `eval`, `resource`, `capture`): the
 process takes messages on the thread the script runs on. While such calls are pending the host makes round trips to
 the process; one unanswered for 3 s (the engine's own responsiveness timeout; a held dialog does not count) makes
 the page unresponsive until the process answers again, which the events `unresponsive` and `responsive` report.
 
-- A `dom`, `eval` or `capture` with `"failUnresponsive": true` fails with kind `unresponsive` once the page is
+- A `dom`, `eval`, `resource` or `capture` with `"failUnresponsive": true` fails with kind `unresponsive` once the page is
   found unresponsive, and at once while it is. Without it the call waits for the page, except `capture`, which
   fails after its own 4 s wait, with kind `unresponsive` when that is why it drew nothing.
 - `goto` and `nav` (`back`, `forward`, `reload`) on an unresponsive page end its web process, failing the calls
