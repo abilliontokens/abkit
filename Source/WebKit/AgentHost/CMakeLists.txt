@@ -15,11 +15,28 @@ set(ABHost_SOURCES
     Image.cpp
     Json.cpp
     Keys.cpp
+    MCPServer.cpp
     Platform.cpp
     Present.cpp
+    ScriptRuntime.cpp
     Transport.cpp
     main.cpp
 )
+
+# MCP mode's tool description and prelude, embedded: every MCP/prelude/*.js, in name order. The glob is checked
+# on every build, so that a script added or removed is picked up without touching this file.
+file(GLOB ABHost_MCP_PRELUDE CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/MCP/prelude/*.js)
+file(GLOB ABHost_MCP_DESCRIPTION CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/MCP/browser.md)
+set(ABHost_MCP_RESOURCES ${CMAKE_CURRENT_BINARY_DIR}/MCPResources.cpp)
+add_custom_command(
+    OUTPUT ${ABHost_MCP_RESOURCES}
+    COMMAND ${CMAKE_COMMAND} -DTOOL_DESCRIPTION=${CMAKE_CURRENT_SOURCE_DIR}/MCP/browser.md
+        -DPRELUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/MCP/prelude -DOUTPUT=${ABHost_MCP_RESOURCES}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/EmbedMCP.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/EmbedMCP.cmake ${ABHost_MCP_PRELUDE} ${ABHost_MCP_DESCRIPTION}
+    VERBATIM
+)
+list(APPEND ABHost_SOURCES ${ABHost_MCP_RESOURCES})
 
 # The build's identity (its commit, and when it was built), which the welcome reports: written on
 # every build, so that ABHost always says the build it is from.

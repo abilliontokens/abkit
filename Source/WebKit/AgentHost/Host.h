@@ -27,7 +27,8 @@
 
 // The protocol's process side: the handshake, the envelope, the operations
 // that belong to no block (`open`, `blocks`, `clipboard`) and what blocks
-// share: the display, the website data stores and the frame stream.
+// share: the display, the website data stores and the frame stream. Requests
+// come from the frame stream or, in MCP mode, from the process's own scripts.
 
 #include "Json.h"
 #include "Present.h"
@@ -46,12 +47,27 @@ namespace AgentHost {
 
 class Block;
 
+// The protocol's revision, which the welcome reports. It goes up with each fix or change a client may
+// need (a client refuses a host older than it needs); a new capability is an op the welcome lists instead.
+// Hosts without one are revision 0. 1: a navigation after a process swap no longer waits out the
+// responsiveness timeout and reloads, dropped navigations and opened media files no longer fail pages.
+// 2: a full capture honors a crop in document coordinates.
+constexpr unsigned protocolRevision = 2;
+
+// The build's identity, written by BuildIdentity.cmake.
+extern const char buildCommit[];
+extern const char buildDate[];
+
 // The answer one request is owed. It is given once: by whoever handles the
 // request, or with a failure when the last holder lets go of it unanswered
 // (the block closed, the page went away).
 class Responder {
 public:
-    Responder(std::weak_ptr<Transport>, const char* channel, std::string&& id);
+    // Where the answer goes, as the JSON text `{"ok":VALUE}` or `{"error":{"kind","message"}}`: into a
+    // frame to the client, or to the script in this process that asked.
+    using Sink = std::function<void(std::string_view answer)>;
+
+    explicit Responder(Sink&&);
     ~Responder();
 
     void ok(std::string_view value = "{}");
@@ -71,9 +87,7 @@ public:
 private:
     void send(std::string_view body);
 
-    std::weak_ptr<Transport> m_transport;
-    const char* m_channel;
-    std::string m_id;
+    Sink m_sink;
     std::string m_unanswered { "the browser block closed before answering" };
     bool m_answered { false };
 };
@@ -93,14 +107,20 @@ public:
     // `dataDirectory`: where profiles keep their website data; empty for none (every profile is then ephemeral).
     // `inspectorAddress`: HOST:PORT a remote inspector serves the host's views from; empty for none (nothing
     // about the engine changes, and the views stay uninspectable).
-    // `quit` is called once, with the process's exit status, when the host is done.
-    Host(std::string&& dataDirectory, std::string&& inspectorAddress, std::function<void(int)>&& quit);
+    Host(std::string&& dataDirectory, std::string&& inspectorAddress);
     ~Host();
 
-    // Starts serving the protocol on the two descriptors. Returns false when the host cannot run.
-    bool start(int input, int output);
+    // Sets up the engine and the display. Returns false when the host cannot run.
+    bool start();
+    // Serves the frame protocol on the two descriptors. `quit` is called once, with the process's exit status,
+    // when the client is done.
+    void serve(int input, int output, std::function<void(int)>&& quit);
     // Closes every block and writes out what is still queued.
     void stop();
+
+    // Handles one `browser` op (the body of a request) from inside the process, as a frame's: `sink` gets the
+    // answer, maybe before this returns.
+    void request(const Json& operation, Responder::Sink&&);
 
     // Whether a remote inspector serves the host's views. It is what the `--inspector` option names.
     bool inspectorEnabled() const { return !m_inspectorAddress.empty(); }

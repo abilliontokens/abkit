@@ -33,6 +33,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace AgentHost {
 
@@ -72,6 +73,8 @@ public:
 
     // Member name of an object; no value when missing or when this is not an object.
     Json get(const char* name) const;
+    // The names of an object's own members; none when this is not an object.
+    std::vector<std::string> keys() const;
     unsigned length() const;
     Json at(unsigned index) const;
 

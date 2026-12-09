@@ -61,4 +61,10 @@ constexpr double maxImagePixels = 16384.0 * 16384.0;
 // (white in a JPEG) past the still. Returns false and says why on failure.
 bool encodeImage(const Still&, const Area&, unsigned width, unsigned height, ImageFormat, int quality, std::vector<uint8_t>& encoded, std::string& error);
 
+// Straight (not premultiplied) RGBA, 8 bits a channel, as a PNG file. Returns false and says why on failure.
+bool encodePNG(const uint8_t* rgba, unsigned width, unsigned height, std::vector<uint8_t>& encoded, std::string& error);
+
+// A PNG or JPEG file as straight RGBA, 8 bits a channel. Returns false and says why on failure.
+bool decodeImage(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, unsigned& width, unsigned& height, std::string& error);
+
 } // namespace AgentHost

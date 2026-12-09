@@ -192,6 +192,19 @@ Json Json::get(const char* name) const
     return adopt(jsc_value_object_get_property(m_value, name));
 }
 
+std::vector<std::string> Json::keys() const
+{
+    std::vector<std::string> keys;
+    if (!isObject())
+        return keys;
+    if (char** names = jsc_value_object_enumerate_properties(m_value)) {
+        for (char** name = names; *name; name++)
+            keys.emplace_back(*name);
+        g_strfreev(names);
+    }
+    return keys;
+}
+
 unsigned Json::length() const
 {
     if (!isArray())

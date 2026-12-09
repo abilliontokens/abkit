@@ -31,9 +31,10 @@
 
 namespace AgentHost {
 
-Transport::Transport(int input, int output, FrameHandler&& frameHandler, ClosedHandler&& closedHandler)
+Transport::Transport(int input, int output, Framing framing, FrameHandler&& frameHandler, ClosedHandler&& closedHandler)
     : m_input(input)
     , m_output(output)
+    , m_framing(framing)
     , m_frameHandler(std::move(frameHandler))
     , m_closedHandler(std::move(closedHandler))
 {
@@ -50,7 +51,12 @@ Transport::~Transport()
 void Transport::start()
 {
     m_started = true;
-    m_reader = std::thread([this] { read(); });
+    m_reader = std::thread([this] {
+        if (m_framing == Framing::Lines)
+            readLines();
+        else
+            read();
+    });
     m_writer = std::thread([this] { write(); });
 }
 
@@ -62,10 +68,15 @@ void Transport::send(std::string_view payload)
     }
     std::string frame;
     frame.reserve(payload.size() + 4);
-    auto size = static_cast<uint32_t>(payload.size());
-    for (unsigned shift = 0; shift < 32; shift += 8)
-        frame.push_back(static_cast<char>((size >> shift) & 0xff));
-    frame.append(payload);
+    if (m_framing == Framing::Lines) {
+        frame.append(payload);
+        frame.push_back('\n');
+    } else {
+        auto size = static_cast<uint32_t>(payload.size());
+        for (unsigned shift = 0; shift < 32; shift += 8)
+            frame.push_back(static_cast<char>((size >> shift) & 0xff));
+        frame.append(payload);
+    }
     {
         std::lock_guard locker(m_lock);
         if (m_finishing)
@@ -132,6 +143,48 @@ void Transport::read()
             if (m_frameHandler)
                 m_frameHandler(std::move(payload));
         });
+    }
+}
+
+void Transport::readLines()
+{
+    std::string pending;
+    char buffer[64 * 1024];
+    auto deliver = [this](std::string_view line) {
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (line.empty())
+            return;
+        runOnMainLoop([this, payload = std::string(line)]() mutable {
+            if (m_frameHandler)
+                m_frameHandler(std::move(payload));
+        });
+    };
+    while (true) {
+        long count = Platform::readSome(m_input, buffer, sizeof(buffer));
+        if (count <= 0) {
+            // A last line without its newline is still a message.
+            if (!count)
+                deliver(pending);
+            closed(count ? "reading the input failed" : nullptr);
+            return;
+        }
+        size_t start = 0;
+        std::string_view chunk(buffer, static_cast<size_t>(count));
+        for (size_t end; (end = chunk.find('\n', start)) != std::string_view::npos; start = end + 1) {
+            if (pending.empty())
+                deliver(chunk.substr(start, end - start));
+            else {
+                pending.append(chunk.substr(start, end - start));
+                deliver(pending);
+                pending.clear();
+            }
+        }
+        pending.append(chunk.substr(start));
+        if (pending.size() > maxFrameSize) {
+            closed("line too large");
+            return;
+        }
     }
 }
 

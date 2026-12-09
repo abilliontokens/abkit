@@ -42,6 +42,18 @@ A client starts `ABHost` from the engine directory and speaks JSON frames to it:
 Each frame is a 4-byte little-endian length and that much UTF-8 JSON. `WebKitBuild/smoke-engine.py` is a complete
 client in a hundred lines.
 
+`ABHost --mcp` is an MCP server instead, for any agent that speaks MCP over stdio. Its one tool, `browser`, runs
+JavaScript that drives tabs with omp's browser API, in a JavaScript engine inside `ABHost`:
+
+```json
+{ "mcpServers": { "abkit": { "command": "/path/to/engine/ABHost", "args": ["--mcp"] } } }
+```
+
+```js
+const tab = await browser.open({ name: "docs", url: "https://example.com" });
+await tab.observe();
+```
+
 - **omp** runs the installed engine for its browser tool whenever it is installed (`browser.open` without `app`,
   or `app: { webkit: true }`), and shows a tab in a window through `ABView` on macOS.
 - **Tern** draws its web views with it: on macOS as blocks of an `ABHost` child process presented over Mach
@@ -50,6 +62,7 @@ client in a hundred lines.
 ## Documentation
 
 - [docs/protocol.md](docs/protocol.md): the host's process, wire format and ops
+- [docs/mcp.md](docs/mcp.md): MCP mode, its `browser` tool and how cells run
 - [docs/events.md](docs/events.md): what a block reports
 - [docs/page.md](docs/page.md): what a page sees
 - [docs/presentation.md](docs/presentation.md): showing a block's frames in another process, and the Mach channel

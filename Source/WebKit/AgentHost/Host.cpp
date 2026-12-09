@@ -40,20 +40,8 @@
 
 namespace AgentHost {
 
-// The protocol's revision, which the welcome reports. It goes up with each fix or change a client may
-// need (a client refuses a host older than it needs); a new capability is an op the welcome lists instead.
-// Hosts without one are revision 0. 1: a navigation after a process swap no longer waits out the
-// responsiveness timeout and reloads, dropped navigations and opened media files no longer fail pages.
-static constexpr unsigned protocolRevision = 1;
-
-// The build's identity, written by BuildIdentity.cmake.
-extern const char buildCommit[];
-extern const char buildDate[];
-
-Responder::Responder(std::weak_ptr<Transport> transport, const char* channel, std::string&& id)
-    : m_transport(std::move(transport))
-    , m_channel(channel)
-    , m_id(std::move(id))
+Responder::Responder(Sink&& sink)
+    : m_sink(std::move(sink))
 {
 }
 
@@ -67,19 +55,8 @@ void Responder::send(std::string_view body)
 {
     if (std::exchange(m_answered, true))
         return;
-    auto transport = m_transport.lock();
-    if (!transport)
-        return;
-    std::string frame;
-    frame.reserve(body.size() + m_id.size() + 32);
-    auto compose = [&](std::string_view answer) {
-        frame.clear();
-        frame.append("{\"id\":").append(m_id).append(",\"").append(m_channel).append("\":").append(answer).append("}");
-    };
-    compose(body);
-    if (frame.size() > Transport::maxFrameSize)
-        compose("{\"error\":{\"kind\":\"failed\",\"message\":\"the answer is too large for a frame\"}}");
-    transport->send(frame);
+    if (auto sink = std::exchange(m_sink, nullptr))
+        sink(body);
 }
 
 void Responder::ok(std::string_view value)
@@ -113,10 +90,9 @@ static void removeTree(const char* path)
     g_remove(path);
 }
 
-Host::Host(std::string&& dataDirectory, std::string&& inspectorAddress, std::function<void(int)>&& quit)
+Host::Host(std::string&& dataDirectory, std::string&& inspectorAddress)
     : m_dataDirectory(std::move(dataDirectory))
     , m_inspectorAddress(std::move(inspectorAddress))
-    , m_quit(std::move(quit))
 {
     GChars token(g_uuid_string_random());
     m_frameToken = std::string("stencil_") + token.get();
@@ -124,7 +100,7 @@ Host::Host(std::string&& dataDirectory, std::string&& inspectorAddress, std::fun
 
 Host::~Host() = default;
 
-bool Host::start(int input, int output)
+bool Host::start()
 {
     // The engine starts its remote inspector servers from this address, and only then: the host names it,
     // nothing is started without it.
@@ -163,13 +139,27 @@ bool Host::start(int input, int output)
         return false;
     // No appearance asked for yet: the one the pages see is the system's, as in Safari.
     followSystemAppearance();
-    m_transport = std::make_shared<Transport>(input, output, [this](std::string&& payload) {
+    return true;
+}
+
+void Host::serve(int input, int output, std::function<void(int)>&& quit)
+{
+    m_quit = std::move(quit);
+    m_transport = std::make_shared<Transport>(input, output, Transport::Framing::LengthPrefixed, [this](std::string&& payload) {
         handleFrame(std::move(payload));
     }, [this](const char* error) {
         handleClosed(error);
     });
     m_transport->start();
-    return true;
+}
+
+void Host::request(const Json& operation, Responder::Sink&& sink)
+{
+    auto reply = std::make_shared<Responder>(std::move(sink));
+    if (!operation.isObject())
+        reply->invalid("a browser op is a JSON object");
+    else
+        dispatch(operation, reply);
 }
 
 void Host::stop()
@@ -255,7 +245,21 @@ void Host::handleFrame(std::string&& payload)
             handleClosed("a request has no id");
             return;
         }
-        auto reply = std::make_shared<Responder>(m_transport, channel, id.serialize());
+        auto reply = std::make_shared<Responder>([transport = std::weak_ptr(m_transport), channel, id = id.serialize()](std::string_view answer) {
+            auto stream = transport.lock();
+            if (!stream)
+                return;
+            std::string frame;
+            frame.reserve(answer.size() + id.size() + 32);
+            auto compose = [&](std::string_view body) {
+                frame.clear();
+                frame.append("{\"id\":").append(id).append(",\"").append(channel).append("\":").append(body).append("}");
+            };
+            compose(answer);
+            if (frame.size() > Transport::maxFrameSize)
+                compose("{\"error\":{\"kind\":\"failed\",\"message\":\"the answer is too large for a frame\"}}");
+            stream->send(frame);
+        });
         if (channel[0] == 'f')
             reply->unsupported("fork: this host has no sessions to fork");
         else if (!body.isObject())

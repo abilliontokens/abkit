@@ -24,21 +24,28 @@
  */
 
 #include "Host.h"
+#include "MCPServer.h"
 #include "Platform.h"
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
-// ABHost [--data-dir DIR] [--inspector HOST:PORT]
+// ABHost [--data-dir DIR] [--inspector HOST:PORT] [--mcp [--mcp-prelude DIR]]
 //
 // Runs headless web views and is driven over its standard streams: requests
 // on standard input, answers on standard output, both as frames of a 4-byte
-// little-endian length and UTF-8 JSON. Diagnostics go to standard error. The
+// little-endian length and UTF-8 JSON. With --mcp it is an MCP server there
+// instead (newline-delimited JSON-RPC), whose `browser` tool runs JavaScript
+// that drives the views; --mcp-prelude loads that tool's prelude from a
+// directory rather than the executable. Diagnostics go to standard error. The
 // process ends, with status 0, when standard input does.
 
 int main(int argc, char** argv)
 {
     std::string dataDirectory;
     std::string inspectorAddress;
+    std::string preludeDirectory;
+    bool mcp = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data-dir") && i + 1 < argc)
             dataDirectory = argv[++i];
@@ -48,10 +55,20 @@ int main(int argc, char** argv)
             inspectorAddress = argv[++i];
         else if (!strncmp(argv[i], "--inspector=", 12))
             inspectorAddress = argv[i] + 12;
+        else if (!strcmp(argv[i], "--mcp"))
+            mcp = true;
+        else if (!strcmp(argv[i], "--mcp-prelude") && i + 1 < argc)
+            preludeDirectory = argv[++i];
+        else if (!strncmp(argv[i], "--mcp-prelude=", 14))
+            preludeDirectory = argv[i] + 14;
         else {
-            fprintf(stderr, "usage: %s [--data-dir DIR] [--inspector HOST:PORT]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--data-dir DIR] [--inspector HOST:PORT] [--mcp [--mcp-prelude DIR]]\n", argv[0]);
             return 64;
         }
+    }
+    if (!preludeDirectory.empty() && !mcp) {
+        fprintf(stderr, "%s: --mcp-prelude goes with --mcp\n", argv[0]);
+        return 64;
     }
     if (!inspectorAddress.empty()) {
         // The remote inspector binds the given address only: a port alone is the loopback Mac, never
@@ -84,18 +101,29 @@ int main(int argc, char** argv)
 
     GMainLoop* loop = g_main_loop_new(nullptr, FALSE);
     int status = 0;
-    AgentHost::Host host(std::move(dataDirectory), std::move(inspectorAddress), [loop, &status](int exitStatus) {
+    AgentHost::Host host(std::move(dataDirectory), std::move(inspectorAddress));
+    if (!host.start())
+        return 1;
+    auto quit = [loop, &status](int exitStatus) {
         status = exitStatus;
         g_main_loop_quit(loop);
-    });
-    if (!host.start(input, output))
-        return 1;
+    };
+    std::unique_ptr<AgentHost::MCPServer> server;
+    if (mcp) {
+        server = std::make_unique<AgentHost::MCPServer>(host, quit);
+        if (!server->start(input, output, preludeDirectory))
+            return 1;
+    } else
+        host.serve(input, output, quit);
     // Asked to end, the host ends as it does when its input does, with the status of a process a signal ended.
     AgentHost::Platform::onTerminationRequest([loop, &status] {
         status = 143;
         g_main_loop_quit(loop);
     });
     g_main_loop_run(loop);
+    // The server's scripts go first: closing the blocks fails what they still wait for.
+    if (server)
+        server->stop();
     host.stop();
     // The engine's helper processes end when this one does.
     return status;

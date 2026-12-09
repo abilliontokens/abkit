@@ -25,8 +25,9 @@
 
 #pragma once
 
-// The protocol stream: frames of a 4-byte little-endian length and that many
-// bytes of UTF-8 JSON, read from one descriptor and written to another.
+// The protocol stream: messages of UTF-8 JSON read from one descriptor and
+// written to another, either as frames of a 4-byte little-endian length and
+// that many bytes (the host's protocol) or one to a line (MCP's stdio).
 // Reading and writing happen on threads of their own, so that neither a slow
 // peer nor a large frame holds up the main loop; frames are handed over and
 // taken on the main loop.
@@ -43,8 +44,15 @@ namespace AgentHost {
 
 class Transport {
 public:
-    // The largest payload a frame may carry.
+    // The largest payload a frame (or a line) may carry.
     static constexpr size_t maxFrameSize = 256u << 20;
+
+    enum class Framing {
+        // A 4-byte little-endian length, then the payload.
+        LengthPrefixed,
+        // The payload, which holds no newline, then a newline. Empty lines are skipped.
+        Lines,
+    };
 
     // Called on the main loop with each frame's payload.
     using FrameHandler = std::function<void(std::string&&)>;
@@ -52,7 +60,7 @@ public:
     // (no error), or reading or writing failed (what went wrong).
     using ClosedHandler = std::function<void(const char* error)>;
 
-    Transport(int input, int output, FrameHandler&&, ClosedHandler&&);
+    Transport(int input, int output, Framing, FrameHandler&&, ClosedHandler&&);
     ~Transport();
 
     void start();
@@ -65,11 +73,13 @@ public:
 
 private:
     void read();
+    void readLines();
     void write();
     void closed(const char* error);
 
     int m_input;
     int m_output;
+    Framing m_framing;
     FrameHandler m_frameHandler;
     ClosedHandler m_closedHandler;
 

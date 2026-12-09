@@ -109,17 +109,8 @@ static std::vector<uint8_t> resample(const Still& still, const Area& area, unsig
     return image;
 }
 
-static bool encodePNG(std::vector<uint8_t>& pixels, unsigned width, unsigned height, std::vector<uint8_t>& encoded, std::string& error)
+bool encodePNG(const uint8_t* rgba, unsigned width, unsigned height, std::vector<uint8_t>& encoded, std::string& error)
 {
-    // PNG holds colour that is not premultiplied.
-    for (size_t i = 0; i < pixels.size(); i += 4) {
-        unsigned alpha = pixels[i + 3];
-        if (alpha == 255 || !alpha)
-            continue;
-        for (unsigned channel = 0; channel < 3; channel++)
-            pixels[i + channel] = static_cast<uint8_t>(std::min(255u, (pixels[i + channel] * 255u + alpha / 2) / alpha));
-    }
-
     png_image image;
     memset(&image, 0, sizeof(image));
     image.version = PNG_IMAGE_VERSION;
@@ -129,13 +120,29 @@ static bool encodePNG(std::vector<uint8_t>& pixels, unsigned width, unsigned hei
     // Room for the largest file the image can make, so that it is compressed once.
     png_alloc_size_t size = PNG_IMAGE_PNG_SIZE_MAX(image);
     encoded.resize(size);
-    if (!png_image_write_to_memory(&image, encoded.data(), &size, 0, pixels.data(), 0, nullptr)) {
-        error = std::string("capture: ") + image.message;
+    if (!png_image_write_to_memory(&image, encoded.data(), &size, 0, rgba, 0, nullptr)) {
+        error = image.message;
         png_image_free(&image);
         return false;
     }
     encoded.resize(size);
     return true;
+}
+
+static bool encodePremultipliedPNG(std::vector<uint8_t>& pixels, unsigned width, unsigned height, std::vector<uint8_t>& encoded, std::string& error)
+{
+    // PNG holds colour that is not premultiplied.
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        unsigned alpha = pixels[i + 3];
+        if (alpha == 255 || !alpha)
+            continue;
+        for (unsigned channel = 0; channel < 3; channel++)
+            pixels[i + channel] = static_cast<uint8_t>(std::min(255u, (pixels[i + channel] * 255u + alpha / 2) / alpha));
+    }
+    if (encodePNG(pixels.data(), width, height, encoded, error))
+        return true;
+    error.insert(0, "capture: ");
+    return false;
 }
 
 struct JPEGErrorManager {
@@ -211,7 +218,86 @@ bool encodeImage(const Still& still, const Area& area, unsigned width, unsigned 
     auto pixels = resample(still, area, width, height);
     if (format == ImageFormat::JPEG)
         return encodeJPEG(pixels, width, height, quality, encoded, error);
-    return encodePNG(pixels, width, height, encoded, error);
+    return encodePremultipliedPNG(pixels, width, height, encoded, error);
+}
+
+// Nothing with a destructor lives in this function: libjpeg reports errors by jumping out of it. `rgb` is
+// allocated with malloc() once the size is known, and freed by the caller.
+static bool decompressJPEG(const uint8_t* data, size_t size, uint8_t** rgb, unsigned* width, unsigned* height, char* message)
+{
+    jpeg_decompress_struct info;
+    JPEGErrorManager manager;
+    info.err = jpeg_std_error(&manager.base);
+    manager.base.error_exit = jpegFailed;
+    if (setjmp(manager.jump)) {
+        memcpy(message, manager.message, JMSG_LENGTH_MAX);
+        jpeg_destroy_decompress(&info);
+        return false;
+    }
+    jpeg_create_decompress(&info);
+    jpeg_mem_src(&info, data, static_cast<unsigned long>(size));
+    jpeg_read_header(&info, TRUE);
+    if (static_cast<double>(info.image_width) * info.image_height > maxImagePixels) {
+        snprintf(message, JMSG_LENGTH_MAX, "%s", "the image is larger than 16384 px square");
+        jpeg_destroy_decompress(&info);
+        return false;
+    }
+    info.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&info);
+    *width = info.output_width;
+    *height = info.output_height;
+    *rgb = static_cast<uint8_t*>(malloc(static_cast<size_t>(info.output_width) * info.output_height * 3));
+    while (info.output_scanline < info.output_height) {
+        JSAMPROW row = *rgb + static_cast<size_t>(info.output_scanline) * info.output_width * 3;
+        jpeg_read_scanlines(&info, &row, 1);
+    }
+    jpeg_finish_decompress(&info);
+    jpeg_destroy_decompress(&info);
+    return true;
+}
+
+bool decodeImage(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, unsigned& width, unsigned& height, std::string& error)
+{
+    if (size >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff) {
+        uint8_t* rgb = nullptr;
+        char message[JMSG_LENGTH_MAX] = "";
+        bool decompressed = decompressJPEG(data, size, &rgb, &width, &height, message);
+        if (decompressed) {
+            size_t pixels = static_cast<size_t>(width) * height;
+            rgba.resize(pixels * 4);
+            for (size_t i = 0; i < pixels; i++) {
+                memcpy(&rgba[i * 4], rgb + i * 3, 3);
+                rgba[i * 4 + 3] = 255;
+            }
+        } else
+            error = std::string("the JPEG image cannot be read: ") + message;
+        free(rgb);
+        return decompressed;
+    }
+
+    png_image image;
+    memset(&image, 0, sizeof(image));
+    image.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_memory(&image, data, size)) {
+        error = std::string("not a PNG or JPEG image: ") + image.message;
+        png_image_free(&image);
+        return false;
+    }
+    image.format = PNG_FORMAT_RGBA;
+    if (static_cast<double>(image.width) * image.height > maxImagePixels) {
+        error = "the image is larger than 16384 px square";
+        png_image_free(&image);
+        return false;
+    }
+    rgba.resize(PNG_IMAGE_SIZE(image));
+    if (!png_image_finish_read(&image, nullptr, rgba.data(), 0, nullptr)) {
+        error = std::string("the PNG image is damaged: ") + image.message;
+        png_image_free(&image);
+        return false;
+    }
+    width = image.width;
+    height = image.height;
+    return true;
 }
 
 } // namespace AgentHost
