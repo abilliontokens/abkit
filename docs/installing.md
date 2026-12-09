@@ -53,7 +53,23 @@ own version's helpers when the link moves on.
 ## From a release
 
 Releases are published to [build.stencil.so](https://build.stencil.so) as product `abkit`: one archive per target,
-holding the engine directory. Unpack it as `~/.o2/lib/abkit`:
+holding the engine directory. The installer puts the newest stable release where omp keeps it
+(`~/.o2/lib/abkit-versions/<version>`, linked from `~/.o2/lib/abkit`), after checking the archive against the build
+service's SHA-256 and starting the host once:
+
+```sh
+curl -fsSL https://stencil.so/abkit.sh | sh
+```
+
+```powershell
+irm https://stencil.so/abkit.ps1 | iex
+```
+
+`--version v<version>` (`-Version`) installs another release; `--uninstall` (`-Uninstall`) removes the engine and the
+versions nothing runs from. An engine Tern manages is left to Tern. `ABKIT_BUILD_URL` names another build service. The
+scripts are `install.sh` and `install.ps1` at the repository's root; stencil.so redirects to them on `main`.
+
+By hand, unpack the archive as `~/.o2/lib/abkit`:
 
 ```sh
 mkdir -p ~/.o2/lib && rm -rf ~/.o2/lib/abkit

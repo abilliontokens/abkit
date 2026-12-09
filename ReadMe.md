@@ -19,6 +19,7 @@ exposes. What exactly a page sees: [docs/page.md](docs/page.md).
 | `Source/WebKit/AgentHost/` | `ABHost` (namespace `AgentHost::`), its web process extension and the macOS viewer `ABView` (`View/`) |
 | `WebKitBuild/` | build, packaging and install scripts per platform (`darwin/`, `linux/`, `win/`), the CI smoke test |
 | `docs/` | the host's protocol and how to build and install the engine |
+| `install.sh`, `install.ps1` | the release installers behind `stencil.so/abkit.sh` and `stencil.so/abkit.ps1` |
 | `.github/workflows/release.yml` | builds every target and publishes releases |
 
 The library keeps WPE's name (`libWPEWebKit-2.0`); the processes are ABKit's: `ABHost`, `ABWebProcess`,
@@ -81,7 +82,8 @@ WebKitBuild/install-engine.sh
 ```
 
 The engine lands in `~/.o2/lib/abkit`, where omp and Tern find it. Linux and Windows: [docs/building.md](docs/building.md).
-Releases for every platform are on [build.stencil.so](https://build.stencil.so) (product `abkit`).
+Releases for every platform are on [build.stencil.so](https://build.stencil.so) (product `abkit`); the newest installs with
+`curl -fsSL https://stencil.so/abkit.sh | sh` (Windows: `irm https://stencil.so/abkit.ps1 | iex`).
 
 ## Upstream
 
