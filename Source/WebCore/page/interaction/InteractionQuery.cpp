@@ -143,7 +143,7 @@ RefPtr<Element> elementForRef(Page& page, const String& ref)
 
 static String collapseWhitespace(const String& text)
 {
-    return text.simplifyWhiteSpace(isASCIIWhitespace);
+    return text.simplifyWhiteSpace(isUnicodeWhitespace);
 }
 
 // Text never matches on letter case or on runs of whitespace; `exact` asks for the whole text rather than
