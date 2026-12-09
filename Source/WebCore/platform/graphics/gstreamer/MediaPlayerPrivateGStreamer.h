@@ -306,6 +306,7 @@ protected:
         Failed,
         // Pipeline is suspended, and the requested state change was saved to be executed when it resumes.
         SavedUntilResume,
+        SavedUntilSeekCompletes,
     };
     ChangePipelineStateResult changePipelineState(GstState);
 
@@ -572,6 +573,11 @@ private:
     MediaTime playbackPosition() const;
 
     virtual void updateStates();
+    void failSeek(PlatformMediaError);
+    void sendHLSSeek(GRefPtr<GstEvent>&&, std::optional<float> rateChange);
+    void didSendHLSSeek(bool succeeded, std::optional<float> rateChange);
+    void applyStateChangesDeferredByHLSSeek();
+    void recoverClockAfterLoss();
     void finishSeek();
     virtual void didPreroll();
 
@@ -640,7 +646,14 @@ private:
     GRefPtr<GstElement> m_textSink;
     GUniquePtr<GstStructure> m_mediaLocations;
     int m_mediaLocationCurrentIndex { 0 };
-    MediaTime m_timeOfOverlappingSeek;
+    std::optional<SeekTarget> m_overlappingSeekTarget;
+    Atomic<bool> m_usesLegacyHLSDemuxer { false };
+    enum class HLSSeekState : uint8_t { Idle, Sending, WaitingForPreroll };
+    HLSSeekState m_hlsSeekState { HLSSeekState::Idle };
+    GstState m_stateDeferredByHLSSeek { GST_STATE_VOID_PENDING };
+    bool m_clockLostDuringHLSSeek { false };
+    std::optional<bool> m_teardownDeferredByHLSSeek;
+    GRefPtr<GstMessage> m_eosDuringHLSSeek;
     // Last playback rate sent through a GStreamer seek.
     float m_lastPlaybackRate { 1 };
     Timer m_fillTimer;

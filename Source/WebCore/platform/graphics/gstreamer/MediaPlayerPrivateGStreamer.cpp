@@ -195,7 +195,6 @@ MediaPlayerPrivateGStreamer::MediaPlayerPrivateGStreamer(MediaPlayer& player)
     , m_player(player)
     , m_referrer(player.referrer())
     , m_cachedDuration(MediaTime::invalidTime())
-    , m_timeOfOverlappingSeek(MediaTime::invalidTime())
     , m_fillTimer(*this, &MediaPlayerPrivateGStreamer::fillTimerFired)
     , m_maxTimeLoaded(MediaTime::zeroTime())
     , m_preload(player.preload())
@@ -240,6 +239,18 @@ MediaPlayerPrivateGStreamer::~MediaPlayerPrivateGStreamer()
 
 void MediaPlayerPrivateGStreamer::tearDown(bool clearMediaPlayer)
 {
+    if (m_hlsSeekState == HLSSeekState::Sending) {
+        m_teardownDeferredByHLSSeek = clearMediaPlayer;
+        return;
+    }
+
+    m_hlsSeekState = HLSSeekState::Idle;
+    m_stateDeferredByHLSSeek = GST_STATE_VOID_PENDING;
+    m_clockLostDuringHLSSeek = false;
+    m_eosDuringHLSSeek = nullptr;
+    if (m_usesLegacyHLSDemuxer.load())
+        failSeek(PlatformMediaError::Cancelled);
+
     GST_DEBUG_OBJECT(pipeline(), "Disposing player");
     m_isPlayerShuttingDown.store(true);
 
@@ -307,6 +318,7 @@ void MediaPlayerPrivateGStreamer::tearDown(bool clearMediaPlayer)
         m_audioSink = nullptr;
         m_textSink = nullptr;
         m_pipeline = nullptr;
+        m_usesLegacyHLSDemuxer.store(false);
         m_durationQuery = nullptr;
         m_bufferingQuery = nullptr;
     }
@@ -435,6 +447,7 @@ void MediaPlayerPrivateGStreamer::load(const String& urlString)
     m_isSeeking = false;
     m_isSeekPending = false;
     m_seekTarget = { };
+    m_overlappingSeekTarget.reset();
 
 #if ENABLE(ENCRYPTED_MEDIA)
     if (m_cdmContext)
@@ -478,6 +491,8 @@ void MediaPlayerPrivateGStreamer::cancelLoad()
         m_durationQuery->invalidate();
     if (m_bufferingQuery)
         m_bufferingQuery->invalidate();
+    if (m_usesLegacyHLSDemuxer.load())
+        failSeek(PlatformMediaError::Cancelled);
     if (m_pipeline)
         changePipelineState(GST_STATE_READY);
 }
@@ -523,18 +538,18 @@ void MediaPlayerPrivateGStreamer::play()
         return;
     }
 
-    if (isPipelineWaitingPreroll()) {
+    if (m_hlsSeekState == HLSSeekState::Idle && isPipelineWaitingPreroll()) {
         GST_DEBUG_OBJECT(pipeline(), "pipeline is waiting preroll (after seek or flush), let's delay moving the pipeline to playing right now");
         m_playbackRatePausedState = PlaybackRatePausedState::ShouldMoveToPlaying;
         return;
     }
 
     auto result = changePipelineState(GST_STATE_PLAYING);
-    if (result == ChangePipelineStateResult::Ok || result == ChangePipelineStateResult::SavedUntilResume) {
+    if (result == ChangePipelineStateResult::Ok || result == ChangePipelineStateResult::SavedUntilResume || result == ChangePipelineStateResult::SavedUntilSeekCompletes) {
         m_isEndReached = false;
         m_isDelayingLoad = false;
         m_preload = MediaPlayer::Preload::Auto;
-        GST_INFO_OBJECT(pipeline(), "Play%s", (result == ChangePipelineStateResult::Ok) ? "" : " (state change saved due to suspend)");
+        GST_INFO_OBJECT(pipeline(), "Play%s", result == ChangePipelineStateResult::Ok ? "" : " (state change deferred)");
 #if ENABLE(MEDIA_TELEMETRY)
         MediaTelemetryReport::singleton().reportPlaybackState(MediaTelemetryReport::AVPipelineState::Play);
 #endif
@@ -685,6 +700,11 @@ bool MediaPlayerPrivateGStreamer::doSeek(const SeekTarget& target, float rate, b
 
     GST_DEBUG_OBJECT(pipeline(), "[Seek] Performing actual seek to %" GST_TIMEP_FORMAT " (endTime: %" GST_TIMEP_FORMAT ") at rate %f", &seekStart, &seekStop, rate);
 
+    if (m_usesLegacyHLSDemuxer.load()) {
+        sendHLSSeek(WTF::move(event), m_isChangingRate && !m_isSeeking ? std::optional { m_playbackRate } : std::nullopt);
+        return true;
+    }
+
     if (isAsync) {
         auto data = createAsyncSeekData();
         data->event = WTF::move(event);
@@ -722,6 +742,94 @@ bool MediaPlayerPrivateGStreamer::doSeek(const SeekTarget& target, float rate, b
     return gst_element_send_event(m_pipeline.get(), gst_event_new_seek(rate, GST_FORMAT_TIME, seekFlags, GST_SEEK_TYPE_SET, seekStart, GST_SEEK_TYPE_SET, seekStop));
 }
 
+void MediaPlayerPrivateGStreamer::sendHLSSeek(GRefPtr<GstEvent>&& event, std::optional<float> rateChange)
+{
+    ASSERT(m_hlsSeekState == HLSSeekState::Idle);
+    m_hlsSeekState = HLSSeekState::Sending;
+
+    // Legacy hlsdemux can hold its manifest lock while webkitwebsrc waits for the main thread.
+    // Sending an event takes the pipeline's state lock too, so state changes must wait without
+    // blocking the main thread. Retain the player until the send returns to keep its callbacks alive.
+    Thread::create("GStreamer HLS seek"_s, [protectedThis = Ref { *this }, pipeline = m_pipeline, event = WTF::move(event), rateChange]() mutable {
+        bool succeeded = gst_element_send_event(pipeline.get(), event.leakRef());
+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), succeeded, rateChange] {
+            protectedThis->didSendHLSSeek(succeeded, rateChange);
+        });
+    })->detach();
+}
+
+void MediaPlayerPrivateGStreamer::didSendHLSSeek(bool succeeded, std::optional<float> rateChange)
+{
+    ASSERT(m_hlsSeekState == HLSSeekState::Sending);
+    m_hlsSeekState = HLSSeekState::Idle;
+    auto eos = std::exchange(m_eosDuringHLSSeek, nullptr);
+    if (auto clearMediaPlayer = std::exchange(m_teardownDeferredByHLSSeek, std::nullopt)) {
+        tearDown(*clearMediaPlayer);
+        return;
+    }
+
+    RefPtr player = m_player.get();
+    if (!player)
+        return;
+
+    if (m_stateDeferredByHLSSeek != GST_STATE_VOID_PENDING && m_stateDeferredByHLSSeek <= GST_STATE_READY) {
+        failSeek(PlatformMediaError::Cancelled);
+        applyStateChangesDeferredByHLSSeek();
+        return;
+    }
+
+    if (!succeeded && m_isSeeking && !m_isSeekPending) {
+        if (auto target = std::exchange(m_overlappingSeekTarget, std::nullopt)) {
+            m_seekTarget = *target;
+            m_isSeekPending = true;
+        } else
+            failSeek(PlatformMediaError::InvalidState);
+    }
+
+    if (m_didErrorOccur)
+        return;
+    m_hlsSeekState = HLSSeekState::WaitingForPreroll;
+
+    if (rateChange) {
+        if (succeeded) {
+            bool mute = *rateChange <= 0 || (!m_shouldPreservePitch && (*rateChange < 0.8 || *rateChange > 2));
+            g_object_set(m_pipeline.get(), "mute", mute, nullptr);
+            m_lastPlaybackRate = *rateChange;
+        } else
+            GST_ERROR_OBJECT(pipeline(), "Set rate to %f failed", *rateChange);
+
+        // A more recent rate request may already be queued.
+        if (m_playbackRate == *rateChange) {
+            m_playbackRate = m_lastPlaybackRate;
+            m_isChangingRate = false;
+            player->rateChanged();
+        }
+    }
+
+    if (eos)
+        handleMessage(eos.get());
+    // Playbin's ASYNC_DONE does not carry the seek event's sequence number and may arrive before
+    // send_event returns. Check the actual state after the send: either this seek already prerolled,
+    // or a later state/ASYNC_DONE message will make us check again.
+    updateStates();
+}
+
+void MediaPlayerPrivateGStreamer::applyStateChangesDeferredByHLSSeek()
+{
+    auto state = std::exchange(m_stateDeferredByHLSSeek, GST_STATE_VOID_PENDING);
+    bool clockLost = std::exchange(m_clockLostDuringHLSSeek, false);
+    if (clockLost && m_isPipelinePlaying && (state == GST_STATE_VOID_PENDING || state == GST_STATE_PLAYING))
+        recoverClockAfterLoss();
+    if (state != GST_STATE_VOID_PENDING && changePipelineState(state) == ChangePipelineStateResult::Failed)
+        loadingFailed(MediaPlayer::NetworkState::Empty);
+}
+
+void MediaPlayerPrivateGStreamer::recoverClockAfterLoss()
+{
+    gst_element_set_state(m_pipeline.get(), GST_STATE_PAUSED);
+    gst_element_set_state(m_pipeline.get(), GST_STATE_PLAYING);
+}
+
 Ref<MediaTimePromise> MediaPlayerPrivateGStreamer::seekToTarget(const SeekTarget& inTarget)
 {
     if (auto previousSeekPromise = std::exchange(m_seekPromise, std::nullopt))
@@ -733,7 +841,7 @@ Ref<MediaTimePromise> MediaPlayerPrivateGStreamer::seekToTarget(const SeekTarget
     GST_INFO_OBJECT(pipeline(), "[Seek] seek attempt to %s", toString(inTarget.time).utf8());
 
     // Avoid useless seeking.
-    if (inTarget.time == currentTime()) {
+    if (!m_isSeeking && inTarget.time == currentTime()) {
         GST_DEBUG_OBJECT(pipeline(), "[Seek] Already at requested position. Aborting.");
         return MediaTimePromise::createAndResolve(inTarget.time);
     }
@@ -762,16 +870,18 @@ Ref<MediaTimePromise> MediaPlayerPrivateGStreamer::seekToTarget(const SeekTarget
     Ref promise = m_seekPromise->promise();
 
     if (!isSeamlessSeekingEnabled() && m_isSeeking) {
-        if (m_seekTarget.time == target.time) {
-            // Nothing new to seek to, we continue current seek.
-            return promise;
-        }
-        m_timeOfOverlappingSeek = target.time;
         if (m_isSeekPending) {
-            GST_DEBUG_OBJECT(pipeline(), "[Seek] A seek is pending already, letting it finish");
+            GST_DEBUG_OBJECT(pipeline(), "[Seek] Replacing the pending seek target");
             m_seekTarget = target;
             return promise;
         }
+        if (m_seekTarget.time == target.time) {
+            m_overlappingSeekTarget.reset();
+            return promise;
+        }
+        m_overlappingSeekTarget = target;
+        if (m_hlsSeekState != HLSSeekState::Idle)
+            return promise;
     }
 
     if (!prepareSeek(target)) {
@@ -779,10 +889,8 @@ Ref<MediaTimePromise> MediaPlayerPrivateGStreamer::seekToTarget(const SeekTarget
         // doSeek()), in which case didEnd() -> finishSeek() already resolved and cleared m_seekPromise.
         // Otherwise the pipeline genuinely couldn't perform the seek: reject with a real error rather
         // than Cancelled so it isn't mistaken for a superseded/aborted seek.
-        if (auto seekPromise = std::exchange(m_seekPromise, std::nullopt)) {
-            m_isSeeking = false;
-            seekPromise->reject(PlatformMediaError::InvalidState);
-        }
+        if (m_seekPromise)
+            failSeek(PlatformMediaError::InvalidState);
     }
     return promise;
 }
@@ -808,7 +916,7 @@ bool MediaPlayerPrivateGStreamer::prepareSeek(const SeekTarget& target)
     m_isSeeking = true;
     m_seekTarget = target;
 
-    if (getStateResult == GST_STATE_CHANGE_ASYNC || state < GST_STATE_PAUSED || m_isEndReached) {
+    if (getStateResult == GST_STATE_CHANGE_ASYNC || state < GST_STATE_PAUSED || m_isEndReached || m_hlsSeekState != HLSSeekState::Idle) {
         m_isSeekPending = true;
         if (m_isEndReached && (!player->isLooping() || !isSeamlessSeekingEnabled())) {
             GST_DEBUG_OBJECT(pipeline(), "[Seek] reset pipeline");
@@ -832,7 +940,7 @@ bool MediaPlayerPrivateGStreamer::prepareSeek(const SeekTarget& target)
 
 void MediaPlayerPrivateGStreamer::updatePlaybackRate()
 {
-    if (isMediaStreamPlayer() || !m_isChangingRate)
+    if (isMediaStreamPlayer() || !m_isChangingRate || (m_usesLegacyHLSDemuxer.load() && (m_isSeeking || m_hlsSeekState != HLSSeekState::Idle)))
         return;
 
     GST_INFO_OBJECT(pipeline(), "Set playback rate to %f", m_playbackRate);
@@ -849,6 +957,8 @@ void MediaPlayerPrivateGStreamer::updatePlaybackRate()
         if (processed && didInstantRateChange)
                 m_lastPlaybackRate = m_playbackRate;
         else if (doSeek(SeekTarget { playbackPosition() }, m_playbackRate)) {
+            if (m_hlsSeekState == HLSSeekState::Sending)
+                return;
             g_object_set(m_pipeline.get(), "mute", mute, nullptr);
             m_lastPlaybackRate = m_playbackRate;
         } else {
@@ -899,7 +1009,7 @@ MediaTime MediaPlayerPrivateGStreamer::currentTime() const
 
     GST_TRACE_OBJECT(pipeline(), "seeking: %s, seekTarget: %s", boolForPrinting(m_isSeeking), m_seekTarget.toString().utf8());
     if (m_isSeeking)
-        return m_seekTarget.time;
+        return m_overlappingSeekTarget ? m_overlappingSeekTarget->time : m_seekTarget.time;
 
     return playbackPosition();
 }
@@ -1367,9 +1477,22 @@ MediaPlayerPrivateGStreamer::ChangePipelineStateResult MediaPlayerPrivateGStream
         m_stateToResume = GST_STATE_VOID_PENDING;
     }
 
+    if (m_hlsSeekState == HLSSeekState::Sending || (m_hlsSeekState == HLSSeekState::WaitingForPreroll && newState >= GST_STATE_PAUSED)) {
+        m_stateDeferredByHLSSeek = newState;
+        return ChangePipelineStateResult::SavedUntilSeekCompletes;
+    }
+
+    if (m_hlsSeekState == HLSSeekState::WaitingForPreroll) {
+        ASSERT(newState <= GST_STATE_READY);
+        m_hlsSeekState = HLSSeekState::Idle;
+        m_stateDeferredByHLSSeek = GST_STATE_VOID_PENDING;
+        m_clockLostDuringHLSSeek = false;
+        failSeek(PlatformMediaError::Cancelled);
+    }
+
     GstState currentState, pending;
     GstStateChangeReturn change = gst_element_get_state(m_pipeline.get(), &currentState, &pending, 0);
-    if (isPipelineWaitingPreroll(currentState, pending, change)) {
+    if (isPipelineWaitingPreroll(currentState, pending, change) && !(newState <= GST_STATE_READY && m_usesLegacyHLSDemuxer.load())) {
         GST_DEBUG_OBJECT(pipeline(), "rejected state change during preroll");
         return ChangePipelineStateResult::Rejected;
     }
@@ -1422,6 +1545,8 @@ void MediaPlayerPrivateGStreamer::setPlaybinURL(const URL& url)
         m_bufferingQuery->invalidate();
     m_cachedDuration = MediaTime::invalidTime();
     m_buffered.clear();
+    if (m_usesLegacyHLSDemuxer.load())
+        failSeek(PlatformMediaError::Cancelled);
 
     m_url = URL { cleanURLString };
     GST_INFO_OBJECT(pipeline(), "Load %s", m_url.string().utf8());
@@ -2385,6 +2510,10 @@ void MediaPlayerPrivateGStreamer::muteChangedCallback(MediaPlayerPrivateGStreame
 
 void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
 {
+    RefPtr player = m_player.get();
+    if (!player)
+        return;
+
     GUniqueOutPtr<GError> err;
     MediaPlayer::NetworkState error;
     bool issueError = true;
@@ -2404,8 +2533,6 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
             return;
         }
     }
-
-    RefPtr player = m_player.get();
 
     // We ignore state changes from internal elements. They are forwarded to playbin2 anyway.
     bool messageSourceIsPlaybin = GST_MESSAGE_SRC(message) == reinterpret_cast<GstObject*>(m_pipeline.get());
@@ -2455,6 +2582,8 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
             issueError = !loadNextLocation();
         if (issueError) {
             m_didErrorOccur = true;
+            if (m_usesLegacyHLSDemuxer.load())
+                failSeek(PlatformMediaError::InvalidState);
             if (m_networkState != error) {
                 m_networkState = error;
                 if (player)
@@ -2468,6 +2597,11 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         GST_WARNING_OBJECT(pipeline(), "%s (url=%s) (code=%d)", err->message, m_url.string().utf8(), err->code);
         break;
     case GST_MESSAGE_EOS: {
+        if (m_hlsSeekState == HLSSeekState::Sending) {
+            m_eosDuringHLSSeek = message;
+            break;
+        }
+
         // In some specific cases, an EOS GstEvent can happen right before a seek. The event is translated
         // by playbin as an EOS GstMessage and posted to the bus, waiting to be forwarded to the main thread.
         // The EOS message (now irrelevant after the seek) is received and processed right after the seek,
@@ -2581,6 +2715,10 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         }
         break;
     case GST_MESSAGE_CLOCK_LOST:
+        if (m_hlsSeekState != HLSSeekState::Idle) {
+            m_clockLostDuringHLSSeek = true;
+            break;
+        }
         // This can only happen in PLAYING state and we should just
         // get a new clock by moving back to PAUSED and then to
         // PLAYING again.
@@ -2590,8 +2728,7 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         // is disabled. It also happens relatively often with
         // HTTP adaptive streams when switching between different
         // variants of a stream.
-        gst_element_set_state(m_pipeline.get(), GST_STATE_PAUSED);
-        gst_element_set_state(m_pipeline.get(), GST_STATE_PLAYING);
+        recoverClockAfterLoss();
         break;
     case GST_MESSAGE_ELEMENT:
 #if USE(GSTREAMER_MPEGTS)
@@ -3001,6 +3138,11 @@ void MediaPlayerPrivateGStreamer::configureElement(GstElement* element)
 {
     configureElementPlatformQuirks(element);
 
+#if OS(DARWIN)
+    if (auto* factory = gst_element_get_factory(element); m_isLegacyPlaybin && factory && !g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE_CAST(factory)), "hlsdemux"))
+        m_usesLegacyHLSDemuxer.store(true);
+#endif
+
     auto name = GMallocString::unsafeAdoptFromUTF8(gst_element_get_name(element));
     String elementClass = String::fromLatin1(unsafeSpan(gst_element_get_metadata(element, GST_ELEMENT_METADATA_KLASS)));
     auto classifiers = elementClass.split('/');
@@ -3165,6 +3307,16 @@ void MediaPlayerPrivateGStreamer::purgeOldDownloadFiles(const String& downloadFi
     }
 }
 
+void MediaPlayerPrivateGStreamer::failSeek(PlatformMediaError error)
+{
+    m_isSeeking = false;
+    m_isSeekPending = false;
+    m_overlappingSeekTarget.reset();
+    invalidateCachedPosition();
+    if (auto seekPromise = std::exchange(m_seekPromise, std::nullopt))
+        seekPromise->reject(error);
+}
+
 void MediaPlayerPrivateGStreamer::finishSeek()
 {
     GST_DEBUG_OBJECT(pipeline(), "[Seek] seeked to %s", toString(m_seekTarget.time).utf8());
@@ -3174,15 +3326,11 @@ void MediaPlayerPrivateGStreamer::finishSeek()
 #endif
     m_isSeeking = false;
     invalidateCachedPosition();
-    if (m_timeOfOverlappingSeek != m_seekTarget.time && m_timeOfOverlappingSeek.isValid()) {
-        if (!prepareSeek(SeekTarget { m_timeOfOverlappingSeek })) {
-            if (auto seekPromise = std::exchange(m_seekPromise, std::nullopt))
-                seekPromise->reject(PlatformMediaError::Cancelled);
-        }
-        m_timeOfOverlappingSeek = MediaTime::invalidTime();
+    if (auto target = std::exchange(m_overlappingSeekTarget, std::nullopt); target && target->time != m_seekTarget.time) {
+        if (!prepareSeek(*target) && m_seekPromise)
+            failSeek(PlatformMediaError::InvalidState);
         return;
     }
-    m_timeOfOverlappingSeek = MediaTime::invalidTime();
 
     // The pipeline can still have a pending state. In this case a position query will fail.
     // Right now we can use m_seekTarget as a fallback.
@@ -3197,6 +3345,12 @@ void MediaPlayerPrivateGStreamer::didPreroll()
     // for a stats update. This avoids missing the detection if the stats are updated when playback
     // took so long after seek that the new stats are now higher than the pre-seek ones.
     updateVideoSinkStatistics();
+
+    if (m_hlsSeekState != HLSSeekState::Idle) {
+        if (m_hlsSeekState == HLSSeekState::WaitingForPreroll)
+            updateStates();
+        return;
+    }
 
     // A flush seek completes on GST_MESSAGE_ASYNC_DONE (re-preroll), which may not be followed by a
     // GST_MESSAGE_STATE_CHANGED reaching updateStates() — the only other place finishSeek() runs.
@@ -3372,6 +3526,11 @@ void MediaPlayerPrivateGStreamer::updateStates()
     case GST_STATE_CHANGE_FAILURE:
         GST_DEBUG_OBJECT(pipeline(), "Failure: State: %s, pending: %s", gst_state_get_name(m_currentState), gst_state_get_name(pending));
         // Change failed.
+        if (m_hlsSeekState == HLSSeekState::WaitingForPreroll) {
+            m_hlsSeekState = HLSSeekState::Idle;
+            failSeek(PlatformMediaError::InvalidState);
+            applyStateChangesDeferredByHLSSeek();
+        }
         return;
     case GST_STATE_CHANGE_NO_PREROLL:
         GST_DEBUG_OBJECT(pipeline(), "No preroll: State: %s, pending: %s", gst_state_get_name(m_currentState), gst_state_get_name(pending));
@@ -3412,17 +3571,24 @@ void MediaPlayerPrivateGStreamer::updateStates()
 
     maybeNotifyClientOfReadyAndNetworkChanges(oldNetworkState, oldReadyState);
 
-    if (getStateResult == GST_STATE_CHANGE_SUCCESS && m_currentState >= GST_STATE_PAUSED) {
+    if (getStateResult == GST_STATE_CHANGE_SUCCESS && m_currentState >= GST_STATE_PAUSED && m_hlsSeekState != HLSSeekState::Sending) {
+        bool didPrerollAfterHLSSeek = m_hlsSeekState == HLSSeekState::WaitingForPreroll;
+        if (didPrerollAfterHLSSeek) {
+            m_hlsSeekState = HLSSeekState::Idle;
+            applyStateChangesDeferredByHLSSeek();
+            if (m_isSeeking && !m_isSeekPending)
+                finishSeek();
+        }
+
         updatePlaybackRate();
-        if (player && m_isSeekPending) {
+        if (player && m_isSeekPending && m_hlsSeekState == HLSSeekState::Idle) {
             GST_DEBUG_OBJECT(pipeline(), "[Seek] committing pending seek to %s", toString(m_seekTarget.time).utf8());
             m_isSeekPending = false;
-            m_isSeeking = doSeek(m_seekTarget, player->rate());
-            if (!m_isSeeking) {
-                invalidateCachedPosition();
+            if (!doSeek(m_seekTarget, player->rate()) && m_seekPromise) {
                 GST_DEBUG_OBJECT(pipeline(), "[Seek] seeking to %s failed", toString(m_seekTarget.time).utf8());
+                failSeek(PlatformMediaError::InvalidState);
             }
-        } else if (m_isSeeking && !(state == GST_STATE_PLAYING && pending == GST_STATE_PAUSED))
+        } else if (m_isSeeking && m_hlsSeekState == HLSSeekState::Idle && !didPrerollAfterHLSSeek && !(state == GST_STATE_PLAYING && pending == GST_STATE_PAUSED))
             finishSeek();
     }
 
@@ -3601,6 +3767,11 @@ void MediaPlayerPrivateGStreamer::didEnd()
     GST_INFO_OBJECT(pipeline(), "Playback ended");
     m_isEndReached = true;
     recalculateDurationIfNeeded();
+
+    if (m_hlsSeekState == HLSSeekState::WaitingForPreroll) {
+        m_hlsSeekState = HLSSeekState::Idle;
+        applyStateChangesDeferredByHLSSeek();
+    }
 
     // Reaching EOS mid-seek means updateStates() won't call finishSeek(), leaving the
     // seek promise (and the "seeked" event) hanging. Complete it here.
@@ -4371,6 +4542,10 @@ bool MediaPlayerPrivateGStreamer::isSeamlessSeekingEnabled() const
     // Seamless seeking makes more sense for videos, in order to avoid a frame flushing when looping
     // back to the beginning of the media.
     if (!player->isVideoPlayer())
+        return false;
+
+    // The legacy HLS demuxer rejects GST_SEEK_FLAG_SEGMENT.
+    if (m_usesLegacyHLSDemuxer.load())
         return false;
 
     // The GStreamer oggdemux element doesn't handle segment seeks.
@@ -5249,7 +5424,7 @@ static bool areAllSinksPlayingForBin(GstBin* bin)
 
 void MediaPlayerPrivateGStreamer::checkPlayingConsistency()
 {
-    if (!pipeline())
+    if (!pipeline() || m_hlsSeekState != HLSSeekState::Idle)
         return;
 
     // Do not check "playing consistency" for mediastream cases, because the pipeline can reach a
