@@ -3,7 +3,8 @@ name: Release
 # Builds the ABKit engine for the eight targets omp ships on, smoke-tests each
 # on its own system (WebKitBuild/smoke-engine.py) and, for a release tag
 # `v<version>`, publishes the eight archives as one build of product `abkit` on
-# build.stencil.so (WebKitBuild/upload-build.sh). Run by hand it builds and
+# build.stencil.so with their manifest signed by the Stencil release key in
+# Cloud KMS (WebKitBuild/upload-build.sh). Run by hand it builds and
 # tests without publishing, every target or those its `targets` input names.
 # Each archive holds the packaged engine directory as `abkit/`
 # (docs/installing.md).
@@ -67,8 +68,8 @@ jobs:
            run: |
               if [[ $GITHUB_REF == refs/tags/v* ]]; then
                  version=${GITHUB_REF_NAME#v}
-                 [[ $version =~ ^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$ ]] ||
-                    { echo "::error::$GITHUB_REF_NAME does not name a version"; exit 1; }
+                 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
+                    { echo "::error::$GITHUB_REF_NAME does not name a semver version"; exit 1; }
                  echo "publish=true" >>"$GITHUB_OUTPUT"
               else
                  version=0.0.0-${GITHUB_SHA::12}
@@ -299,6 +300,13 @@ jobs:
            with:
               path: dist
               merge-multiple: true
+         # upload-build.sh signs the build's manifest with the Stencil release
+         # key in Cloud KMS as codesign-ci, through this workload identity.
+         - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+           with:
+              workload_identity_provider: projects/841329421224/locations/global/workloadIdentityPools/github/providers/github-actions
+              service_account: codesign-ci@stencil-base.iam.gserviceaccount.com
+         - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
          - name: Publish to build.stencil.so
            env:
               v: ${{ needs.version.outputs.version }}
