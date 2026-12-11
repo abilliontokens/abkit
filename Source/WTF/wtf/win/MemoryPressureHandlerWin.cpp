@@ -63,7 +63,8 @@ void MemoryPressureHandler::windowsLowMemoryNotificationFired()
     // re-registers on an event that may still be signaled, so the leak ran at
     // firing rate (millions of handles while the system stayed under memory
     // pressure). Safe to wait for completion here: this runs on the main thread
-    // via callOnMainThread, after lowMemoryNotificationCallback has returned.
+    // via callOnMainThread, and the callback only enqueues this handler without
+    // blocking on the main thread, so waiting for it to finish cannot deadlock.
     if (m_lowMemoryWaitHandle) {
         ::UnregisterWaitEx(m_lowMemoryWaitHandle, INVALID_HANDLE_VALUE);
         m_lowMemoryWaitHandle = nullptr;
