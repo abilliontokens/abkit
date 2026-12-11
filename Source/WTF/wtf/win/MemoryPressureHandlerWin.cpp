@@ -56,7 +56,18 @@ void MemoryPressureHandler::beginWaitingForLowMemoryNotification()
 
 void MemoryPressureHandler::windowsLowMemoryNotificationFired()
 {
-    m_lowMemoryWaitHandle = nullptr;
+    // WT_EXECUTEONLYONCE unregisters the wait when it fires, but the wait object
+    // (and the WaitCompletionPacket handle behind it) is freed only by
+    // UnregisterWaitEx. Discarding m_lowMemoryWaitHandle here leaked one kernel
+    // handle per firing, and beginWaitingForLowMemoryNotification() below
+    // re-registers on an event that may still be signaled, so the leak ran at
+    // firing rate (millions of handles while the system stayed under memory
+    // pressure). Safe to wait for completion here: this runs on the main thread
+    // via callOnMainThread, after lowMemoryNotificationCallback has returned.
+    if (m_lowMemoryWaitHandle) {
+        ::UnregisterWaitEx(m_lowMemoryWaitHandle, INVALID_HANDLE_VALUE);
+        m_lowMemoryWaitHandle = nullptr;
+    }
 
     if (!m_installed || !m_lowMemoryHandle)
         return;
